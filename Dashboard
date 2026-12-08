@@ -8,12 +8,13 @@
 #include <time.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include "qrcode.h"
+#include <ricmoo_qrcode.h>
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeSans9pt7b.h>
 #include <FluxGarage_RoboEyes.h>
+
 
 #define i2c_Address 0x3c
 #define SCREEN_WIDTH 128
@@ -28,12 +29,12 @@
 #define NUM_EXPR 24
 
 // ---------- USER SETTINGS ----------
-const char* WIFI_SSID = "YOUR_WIFI_NAME";
-const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+const char* WIFI_SSID = "Admin";
+const char* WIFI_PASS = "password";
 const char* CITY = "Bangalore";
 const long GMT_OFFSET = 19800;
 const char* AP_NAME = "ArduinoTech";
-const char* AP_PASS = "arduino1";
+const char* AP_PASS = "password";
 // -----------------------------------
 
 enum Mode { M_HOME, M_MENU, M_CLOCK, M_WEATHER, M_STOPWATCH, M_TIMER, M_GAMEMENU,
