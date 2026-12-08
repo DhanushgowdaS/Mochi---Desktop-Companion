@@ -1,0 +1,2866 @@
+#include <SPI.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_NeoPixel.h>
+#include "qrcode.h"
+#include <Fonts/FreeSansBold18pt7b.h>
+#include <Fonts/FreeSansBold12pt7b.h>
+#include <Fonts/FreeSansBold9pt7b.h>
+#include <Fonts/FreeSans9pt7b.h>
+#include <FluxGarage_RoboEyes.h>
+
+#define i2c_Address 0x3c
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define WHT SSD1306_WHITE
+#define BLK SSD1306_BLACK
+
+#define LONG_MS 800
+#define TAP_GAP 320
+#define GAME_EXIT_MS 1300
+#define NUM_EXPR 24
+
+#define LED_PIN 3
+#define BTN_PIN 4
+#define NUM_LEDS 16
+#define NUM_FX 28
+
+// ---------- USER SETTINGS ----------
+const char* WIFI_SSID = "Admin";
+const char* WIFI_PASS = "password";
+const char* CITY = "Bangalore";
+const long GMT_OFFSET = 19800;
+const char* AP_NAME = "ArduinoTech";
+const char* AP_PASS = "password";
+// -----------------------------------
+
+enum Mode { M_HOME, M_MENU, M_CLOCK, M_WEATHER, M_STOPWATCH, M_TIMER, M_GAMEMENU,
+            M_DINO, M_FLAPPY, M_STACK, M_CAR, M_SHOOT, M_TARGET, M_PONG, M_CONNECT, M_TEXT, M_DRAW };
+enum Gesture { G_NONE, G_SINGLE, G_DOUBLE, G_LONG };
+Mode mode = M_HOME;
+
+int expr = 0;
+unsigned long exprT = 0;
+bool autoExpr = false;
+unsigned long autoT = 0;
+unsigned long lastInteract = 0;
+char toastBuf[26];
+unsigned long toastUntil = 0;
+void drawEyeOverlay();
+
+class EyeDisplay : public Adafruit_SSD1306 {
+ public:
+  using Adafruit_SSD1306::Adafruit_SSD1306;
+  void display() {
+    if (mode == M_HOME) drawEyeOverlay();
+    if (millis() < toastUntil) {
+      int w = strlen(toastBuf) * 6 + 10;
+      int x = (128 - w) / 2;
+      fillRoundRect(x, 52, w, 12, 6, SSD1306_BLACK);
+      drawRoundRect(x, 52, w, 12, 6, SSD1306_WHITE);
+      setFont(NULL);
+      setTextSize(1);
+      setTextColor(SSD1306_WHITE);
+      setCursor(x + 5, 54);
+      print(toastBuf);
+    }
+    Adafruit_SSD1306::display();
+  }
+};
+
+EyeDisplay display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+RoboEyes<EyeDisplay> roboEyes(display);
+
+WebServer server(80);
+DNSServer dnsServer;
+QRCode qrc;
+uint8_t qrBuf[160];
+GFXcanvas1 padCv(128, 64);
+Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+const int touchPin = 1;
+int moodCounter = 0;
+
+const char* mainNames[6] = {"Clock", "Weather", "Stopwatch", "Timer", "Games", "Connect"};
+const char* gameNames[7] = {"Dino Run", "Flappy", "Stack", "Car Race", "Shooter", "Target", "Pong"};
+int menuIndex = 0, gameIndex = 0;
+float slideOff = 0;
+bool pressedEdge = false, touching = false;
+unsigned long holdMs = 0, lastDraw = 0, lastStep = 0;
+int clkH = 10, clkM = 10;
+
+int joyX = 0, joyY = 0;
+bool joyA = false, joyB = false, fireEdge = false, joyUpEdge = false;
+unsigned long joyLast = 0;
+bool joyAlive() { return millis() - joyLast < 2500; }
+
+void showToast(const String& s) {
+  s.substring(0, 22).toCharArray(toastBuf, sizeof(toastBuf));
+  toastUntil = millis() + 1100;
+}
+
+// ---------- Gesture detector ----------
+Gesture readGesture() {
+  static bool last = false, longFired = false;
+  static unsigned long pressStart = 0, lastRelease = 0;
+  static uint8_t taps = 0;
+  bool now = digitalRead(touchPin);
+  unsigned long ms = millis();
+  Gesture g = G_NONE;
+  pressedEdge = false;
+
+  if (now && !last) { pressStart = ms; longFired = false; pressedEdge = true; }
+  touching = now;
+  holdMs = now ? ms - pressStart : 0;
+  if (now && !longFired && ms - pressStart > LONG_MS) { longFired = true; taps = 0; g = G_LONG; }
+  if (!now && last && !longFired) { taps++; lastRelease = ms; }
+  last = now;
+
+  if (taps > 0 && !now && ms - lastRelease > TAP_GAP) {
+    g = (taps >= 2) ? G_DOUBLE : G_SINGLE;
+    taps = 0;
+  }
+  return g;
+}
+
+// ---------- NEON LED ENGINE ----------
+const uint32_t VIB[7] = {0x8F00FF, 0x4B0082, 0x0000FF, 0x00FF00, 0xFFFF00, 0xFF7F00, 0xFF0000};
+const char* vibName[7] = {"Violet", "Indigo", "Blue", "Green", "Yellow", "Orange", "Red"};
+const char* fxName[NUM_FX] = {"Off", "Solid", "Breathe", "Blink", "Strobe", "Rainbow", "Color Fade", "VIBGYOR",
+  "Chase", "Dual Chase", "Theater", "Scanner", "Comet", "Meteor", "Twinkle", "Sparkle", "Wave", "Color Wipe",
+  "Heartbeat", "Bounce", "Fire", "Candle", "Police", "Disco", "Ocean", "Aurora", "Lava", "Fireworks"};
+
+uint32_t px[NUM_LEDS];
+uint32_t ledCol = 0x8F00FF, ledPh = 0;
+int ledIdx = 0, ledFx = 1, ledBr = 90, ledSp = 5;
+unsigned long ledLast = 0;
+bool ledWasOff = false;
+
+uint32_t scaleC(uint32_t c, uint8_t s) {
+  uint8_t r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+  return strip.Color((r * s) >> 8, (g * s) >> 8, (b * s) >> 8);
+}
+void fillPx(uint32_t c) { for (int i = 0; i < NUM_LEDS; i++) px[i] = c; }
+void fadePx(uint8_t s) { for (int i = 0; i < NUM_LEDS; i++) px[i] = scaleC(px[i], s); }
+void pushPx() {
+  for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, px[i]);
+  strip.show();
+}
+
+bool fxUsesColor(int f) {
+  switch (f) {
+    case 1: case 2: case 3: case 4: case 8: case 9: case 10: case 11: case 12: case 13:
+    case 14: case 15: case 16: case 17: case 18: case 19: return true;
+    default: return false;
+  }
+}
+
+void ledSetFx(int f) { ledFx = f; ledPh = 0; fillPx(0); }
+
+void ledFrame() {
+  uint32_t t = ledPh++;
+  const int n = NUM_LEDS;
+  uint32_t c = ledCol;
+  switch (ledFx) {
+    case 1: fillPx(c); break;
+    case 2: fillPx(scaleC(c, (uint8_t)(128 + 127 * sinf(t * 0.12f)))); break;
+    case 3: fillPx(((t / 6) % 2) ? c : 0); break;
+    case 4: fillPx((t % 6) == 0 ? c : 0); break;
+    case 5: for (int i = 0; i < n; i++) px[i] = strip.ColorHSV((uint16_t)(t * 700 + i * 65536UL / n)); break;
+    case 6: fillPx(strip.ColorHSV((uint16_t)(t * 450))); break;
+    case 7: fillPx(VIB[(t / 25) % 7]); break;
+    case 8: fadePx(110); px[t % n] = c; break;
+    case 9: fadePx(110); px[t % n] = c; px[(t + n / 2) % n] = c; break;
+    case 10: for (int i = 0; i < n; i++) px[i] = (((i + t / 3) % 3) == 0) ? c : 0; break;
+    case 11: {
+      int p = t % (2 * n - 2);
+      if (p >= n) p = 2 * n - 2 - p;
+      fadePx(150); px[p] = c;
+    } break;
+    case 12: fadePx(200); px[t % n] = c; break;
+    case 13: {
+      for (int i = 0; i < n; i++) if (random(10) > 3) px[i] = scaleC(px[i], 185);
+      int h = t % (n + 5);
+      if (h < n) px[h] = c;
+    } break;
+    case 14: fadePx(215); if (random(100) < 30) px[random(n)] = c; break;
+    case 15: fillPx(scaleC(c, 35)); if (random(100) < 45) px[random(n)] = 0xFFFFFF; break;
+    case 16: for (int i = 0; i < n; i++) px[i] = scaleC(c, (uint8_t)(130 + 125 * sinf(t * 0.2f - i * 0.7f))); break;
+    case 17: {
+      int p = t % (2 * n);
+      fillPx(0);
+      if (p < n) { for (int i = 0; i <= p; i++) px[i] = c; }
+      else { for (int i = p - n + 1; i < n; i++) px[i] = c; }
+    } break;
+    case 18: {
+      int ph = t % 36;
+      uint8_t b = ph < 3 ? 255 : (ph < 7 ? 40 : (ph < 10 ? 210 : 25));
+      fillPx(scaleC(c, b));
+    } break;
+    case 19: {
+      float f = fabsf(sinf(t * 0.09f)) * (n - 1);
+      fadePx(120); px[(int)f] = c;
+    } break;
+    case 20:
+      for (int i = 0; i < n; i++) {
+        uint8_t f = random(90, 255);
+        px[i] = strip.Color(f, (uint8_t)((f * random(10, 60)) >> 8), 0);
+      }
+      break;
+    case 21: {
+      uint8_t f = random(110, 255);
+      fillPx(strip.Color(f, (uint8_t)((f * 90) >> 8), (uint8_t)((f * 18) >> 8)));
+    } break;
+    case 22: {
+      bool a = (t / 4) % 2;
+      for (int i = 0; i < n; i++) px[i] = ((i < n / 2) == a) ? 0xFF0000 : 0x0000FF;
+      if (t % 8 == 7) fillPx(0);
+    } break;
+    case 23: if (t % 4 == 0) for (int i = 0; i < n; i++) px[i] = strip.ColorHSV((uint16_t)random(65536)); break;
+    case 24:
+      for (int i = 0; i < n; i++)
+        px[i] = strip.ColorHSV((uint16_t)(36000 + 7000 * sinf(t * 0.04f + i * 0.5f)), 255, (uint8_t)(120 + 120 * sinf(t * 0.1f + i * 0.6f)));
+      break;
+    case 25:
+      for (int i = 0; i < n; i++)
+        px[i] = strip.ColorHSV((uint16_t)(32000 + 16000 * sinf(t * 0.03f + i * 0.4f)), 255, (uint8_t)(150 + 100 * sinf(t * 0.07f + i * 0.8f)));
+      break;
+    case 26:
+      for (int i = 0; i < n; i++)
+        px[i] = strip.ColorHSV((uint16_t)(2500 + 2500 * sinf(t * 0.05f + i * 0.5f)), 255, (uint8_t)(110 + 140 * (0.5f + 0.5f * sinf(t * 0.06f + i * 0.9f))));
+      break;
+    case 27:
+      fadePx(190);
+      if (random(100) < 14) {
+        int p = random(n);
+        uint32_t cl = strip.ColorHSV((uint16_t)random(65536));
+        px[p] = cl;
+        if (p > 0) px[p - 1] = scaleC(cl, 110);
+        if (p < n - 1) px[p + 1] = scaleC(cl, 110);
+      }
+      break;
+    default: fillPx(0); break;
+  }
+}
+
+void ledTick() {
+  unsigned long ms = millis();
+  unsigned long fm = 62 - ledSp * 5;
+  if (ms - ledLast < fm) return;
+  ledLast = ms;
+  if (ledFx == 0) {
+    if (!ledWasOff) { ledWasOff = true; fillPx(0); pushPx(); }
+    return;
+  }
+  ledWasOff = false;
+  ledFrame();
+  pushPx();
+}
+
+void nextColor() {
+  if (!fxUsesColor(ledFx)) ledSetFx(1);
+  ledIdx = (ledIdx >= 6) ? 0 : ledIdx + 1;
+  ledCol = VIB[ledIdx];
+  showToast(String("LED ") + vibName[ledIdx]);
+}
+
+void nextEffect() {
+  ledSetFx(ledFx % (NUM_FX - 1) + 1);
+  showToast(String("FX ") + fxName[ledFx]);
+}
+
+void buttonTick() {
+  static bool last = false, longDone = false;
+  static unsigned long t0 = 0;
+  bool p = (digitalRead(BTN_PIN) == LOW);
+  unsigned long ms = millis();
+  if (p) lastInteract = ms;
+  if (p && !last) { t0 = ms; longDone = false; }
+  if (p && !longDone && ms - t0 > 700) { longDone = true; nextEffect(); }
+  if (!p && last && !longDone && ms - t0 > 30) nextColor();
+  last = p;
+}
+
+// ---------- Drawing helpers ----------
+void drawCentered(const char* s, int y, const GFXfont* f, int cx = 64) {
+  int16_t x1, y1; uint16_t w, h;
+  display.setFont(f);
+  display.setTextSize(1);
+  display.getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor(cx - w / 2 - x1, y);
+  display.print(s);
+}
+
+void drawSmall(const char* s, int x, int y, uint8_t size = 1) {
+  display.setFont(NULL);
+  display.setTextSize(size);
+  display.setCursor(x, y);
+  display.print(s);
+}
+
+void drawTitle(const char* s) {
+  display.setTextColor(WHT);
+  drawSmall(s, 0, 0);
+  display.drawFastHLine(0, 10, 128, WHT);
+}
+
+void drawChip(int x, int y, int w, const char* t, bool fill, bool play) {
+  uint16_t fg = fill ? BLK : WHT;
+  if (fill) display.fillRoundRect(x, y, w, 14, 7, WHT);
+  else display.drawRoundRect(x, y, w, 14, 7, WHT);
+  int tw = strlen(t) * 6 + (play ? 10 : 0);
+  int tx = x + (w - tw) / 2;
+  display.setFont(NULL);
+  display.setTextSize(1);
+  display.setTextColor(fg);
+  display.setCursor(tx, y + 3); display.print(t);
+  display.setCursor(tx + 1, y + 3); display.print(t);
+  if (play) {
+    int px2 = tx + strlen(t) * 6 + 3;
+    display.fillTriangle(px2, y + 3, px2, y + 10, px2 + 5, y + 6, fg);
+  }
+  display.setTextColor(WHT);
+}
+
+void drawBigButton(const char* label, int icon) {
+  int16_t x1, y1; uint16_t w, h;
+  display.setFont(&FreeSansBold9pt7b);
+  display.setTextSize(1);
+  display.getTextBounds(label, 0, 0, &x1, &y1, &w, &h);
+  int pw = w + 34, bx = 64 - pw / 2, ix = bx + 10, iy = 50;
+  display.fillRoundRect(bx, 45, pw, 18, 9, WHT);
+  if (icon == 0) display.fillTriangle(ix, iy, ix, iy + 8, ix + 7, iy + 4, BLK);
+  else if (icon == 1) { display.fillRect(ix, iy, 3, 8, BLK); display.fillRect(ix + 4, iy, 3, 8, BLK); }
+  else {
+    display.drawCircle(ix + 4, iy + 4, 4, BLK);
+    display.fillRect(ix + 4, iy - 1, 5, 4, WHT);
+    display.fillTriangle(ix + 3, iy - 2, ix + 3, iy + 2, ix + 8, iy, BLK);
+  }
+  display.setTextColor(BLK);
+  display.setCursor(ix + 14 - x1, 59);
+  display.print(label);
+  display.setTextColor(WHT);
+}
+
+void drawExitBar() {
+  if (touching && holdMs > 700) {
+    int w = (int)(26UL * (holdMs - 700) / 600UL);
+    if (w > 26) w = 26;
+    display.fillRect(0, 0, 40, 14, BLK);
+    display.setTextColor(WHT);
+    drawSmall("EXIT", 0, 0);
+    display.drawRect(0, 9, 28, 4, WHT);
+    display.fillRect(1, 10, w, 2, WHT);
+  }
+}
+
+// ---------- Boot splash ----------
+void drawHex(int cx0, int cy0, int r) {
+  for (int i = 0; i < 6; i++) {
+    float a1 = i * PI / 3 - PI / 2, a2 = (i + 1) * PI / 3 - PI / 2;
+    display.drawLine(cx0 + cosf(a1) * r, cy0 + sinf(a1) * r, cx0 + cosf(a2) * r, cy0 + sinf(a2) * r, WHT);
+  }
+}
+
+void showSplash() {
+  for (int f = 0; f <= 22; f++) {
+    display.clearDisplay();
+    display.setTextColor(WHT);
+    int r = f * 22 / 22;
+    drawHex(30, 32, r);
+    if (r > 14) {
+      display.drawRoundRect(22, 24, 16, 16, 3, WHT);
+      for (int k = 0; k < 3; k++) {
+        display.drawFastVLine(25 + k * 5, 21, 3, WHT); display.drawFastVLine(25 + k * 5, 40, 3, WHT);
+        display.drawFastHLine(19, 27 + k * 5, 3, WHT); display.drawFastHLine(38, 27 + k * 5, 3, WHT);
+      }
+      display.fillTriangle(33, 26, 27, 33, 31, 33, WHT);
+      display.fillTriangle(29, 31, 34, 31, 28, 38, WHT);
+    }
+    if (f >= 12) {
+      drawCentered("Arduino", 30, &FreeSansBold9pt7b, 92);
+      drawCentered("Tech", 52, &FreeSansBold12pt7b, 92);
+    }
+    display.display();
+    delay(40);
+  }
+  delay(900);
+}
+
+// ---------- Eye expressions ----------
+void drawSparkle(int x, int y, int r) {
+  display.drawFastHLine(x - r, y, 2 * r + 1, WHT);
+  display.drawFastVLine(x, y - r, 2 * r + 1, WHT);
+  if (r >= 2) {
+    display.drawPixel(x - 1, y - 1, WHT); display.drawPixel(x + 1, y - 1, WHT);
+    display.drawPixel(x - 1, y + 1, WHT); display.drawPixel(x + 1, y + 1, WHT);
+  }
+}
+
+void drawBigStar(int x, int y, int r) {
+  int t = r / 3;
+  display.fillTriangle(x, y - r, x - t, y, x + t, y, WHT);
+  display.fillTriangle(x, y + r, x - t, y, x + t, y, WHT);
+  display.fillTriangle(x - r, y, x, y - t, x, y + t, WHT);
+  display.fillTriangle(x + r, y, x, y - t, x, y + t, WHT);
+}
+
+void drawSpiral(int ox, int oy, float ph, int dr) {
+  float pxx = ox, pyy = oy;
+  for (float a = 0.3f; a < 16.0f; a += 0.4f) {
+    float ang = ph + dr * a * 0.8f;
+    float nx = ox + cosf(ang) * a, ny = oy + sinf(ang) * a;
+    display.drawLine((int)pxx, (int)pyy, (int)nx, (int)ny, WHT);
+    pxx = nx; pyy = ny;
+  }
+}
+
+void drawHeart(int cx, int cy, int r) {
+  display.fillCircle(cx - r, cy - r / 2, r, WHT);
+  display.fillCircle(cx + r, cy - r / 2, r, WHT);
+  display.fillTriangle(cx - 2 * r, cy - r / 2 + 1, cx + 2 * r, cy - r / 2 + 1, cx, cy + 2 * r, WHT);
+}
+
+void drawNote(int x, int y) {
+  display.fillCircle(x, y, 2, WHT);
+  display.drawFastVLine(x + 2, y - 9, 10, WHT);
+  display.drawLine(x + 2, y - 9, x + 6, y - 6, WHT);
+  display.drawLine(x + 2, y - 8, x + 6, y - 5, WHT);
+}
+
+void drawTear(int x, int y) {
+  display.fillCircle(x, y, 2, WHT);
+  display.fillTriangle(x - 2, y, x + 2, y, x, y - 5, WHT);
+}
+
+void drawEyeOverlay() {
+  unsigned long ms = millis(), t = ms - exprT;
+  display.setTextColor(WHT);
+  switch (expr) {
+    case 4: {
+      static const int sx[4] = {10, 116, 14, 112};
+      static const int sy[4] = {10, 12, 54, 52};
+      for (int i = 0; i < 4; i++) {
+        int r = 1 + (int)(fabsf(sinf(ms / 260.0f + i * 1.7f)) * 2.6f);
+        drawSparkle(sx[i], sy[i], r);
+      }
+    } break;
+    case 5: {
+      for (int side = 0; side < 2; side++) {
+        int x = side ? 95 : 33;
+        for (int d = 0; d < 2; d++) {
+          unsigned long ph = (ms + d * 450 + side * 220) % 900;
+          int y = 44 + (int)(ph * 19 / 900);
+          if (y < 62) drawTear(x, y);
+        }
+      }
+    } break;
+    case 6: {
+      int ph = (t / 600) % 4;
+      display.fillCircle(90, 38, 1, WHT);
+      if (ph >= 1) display.fillCircle(95, 32, 2, WHT);
+      if (ph >= 2) {
+        display.drawRoundRect(100, 3, 26, 22, 8, WHT);
+        if (ph == 2) drawSmall("?", 109, 6, 2);
+        else {
+          display.fillCircle(107, 14, 1, WHT);
+          display.fillCircle(113, 14, 1, WHT);
+          display.fillCircle(119, 14, 1, WHT);
+        }
+      }
+    } break;
+    case 7: {
+      static const int nb[3] = {8, 118, 100};
+      for (int i = 0; i < 3; i++) {
+        unsigned long ph = (ms / 28 + i * 67) % 190;
+        int y = 62 - (int)(ph * 56 / 190);
+        int x = nb[i] + (int)(sinf(ms / 220.0f + i * 2.0f) * 4);
+        drawNote(x, y);
+      }
+    } break;
+    case 8: {
+      display.fillRect(8, 4, 112, 56, BLK);
+      int r = 6 + (int)(fabsf(sinf(ms / 220.0f)) * 2.5f);
+      drawHeart(40, 30, r);
+      drawHeart(88, 30, r);
+      display.fillCircle(40 - r - 1, 30 - r / 2 - 2, 1, BLK);
+      display.fillCircle(88 - r - 1, 30 - r / 2 - 2, 1, BLK);
+      static const int hx[3] = {6, 121, 64};
+      for (int i = 0; i < 3; i++) {
+        unsigned long ph = (ms / 30 + i * 60) % 180;
+        int y = 62 - (int)(ph * 58 / 180);
+        drawHeart(hx[i], y, 2);
+      }
+    } break;
+    case 9: {
+      int ph = (t / 700) % 5;
+      if (ph >= 1) drawSmall("z", 90, 18, 1);
+      if (ph >= 2) drawSmall("z", 99, 8, 2);
+      if (ph >= 3) drawSmall("Z", 113, 0, 2);
+    } break;
+    case 10: {
+      int bob = (int)(sinf(ms / 110.0f) * 2);
+      for (int k = 0; k < 2; k++) {
+        int x = k ? 117 : 5;
+        display.fillRoundRect(x, 4 + bob, 4, 14, 2, WHT);
+        display.fillCircle(x + 2, 24 + bob, 2, WHT);
+      }
+    } break;
+    case 11: {
+      float ph = (ms % 700) / 700.0f;
+      int dx = (int)(ph * 10), dy = (int)(ph * 14);
+      drawTear(22 - dx, 38 + dy);
+      drawTear(106 + dx, 38 + dy);
+    } break;
+    case 12:
+      if ((t % 2400) > 1800) drawSparkle(112, 10, 2 + (int)(fabsf(sinf(ms / 90.0f)) * 2));
+      break;
+    case 13: {
+      for (int k = 0; k < 2; k++) {
+        int x0 = k ? 65 : 19;
+        display.fillRoundRect(x0, 13, 44, 38, 12, BLK);
+        for (int yy = 17; yy < 48; yy += 2) display.drawFastHLine(x0 + 5, yy, 34, WHT);
+        display.drawRoundRect(x0, 13, 44, 38, 12, WHT);
+        display.drawRoundRect(x0 + 1, 14, 42, 36, 11, WHT);
+        int sx = 12 + (int)((ms / 40) % 20);
+        display.drawLine(x0 + sx, 17, x0 + sx - 8, 46, BLK);
+        display.drawLine(x0 + sx + 1, 17, x0 + sx - 7, 46, BLK);
+        display.drawLine(x0 + sx + 2, 17, x0 + sx - 6, 46, BLK);
+      }
+      display.fillRect(62, 19, 4, 3, WHT);
+      display.drawLine(19, 20, 5, 17, WHT);
+      display.drawLine(109, 20, 123, 17, WHT);
+    } break;
+    case 14: {
+      display.fillRect(21, 12, 40, 40, BLK);
+      display.fillRect(67, 12, 40, 40, BLK);
+      float ph = ms / 160.0f;
+      drawSpiral(41, 32, ph, 1);
+      drawSpiral(87, 32, -ph, -1);
+      for (int i = 0; i < 3; i++) {
+        float a = ms / 260.0f + i * 2.09f;
+        drawSparkle(64 + (int)(cosf(a) * 26), 5 + (int)(sinf(a) * 3), 1);
+      }
+    } break;
+    case 15:
+      if ((ms / 200) % 2) { drawSmall("!", 4, 4, 3); drawSmall("!", 108, 4, 3); }
+      break;
+    case 16: {
+      display.fillRect(21, 12, 40, 40, BLK);
+      display.fillRect(67, 12, 40, 40, BLK);
+      int r = 10 + (int)(fabsf(sinf(ms / 180.0f)) * 5);
+      drawBigStar(41, 32, r);
+      drawBigStar(87, 32, r);
+      static const int qx[4] = {8, 120, 10, 118};
+      static const int qy[4] = {8, 10, 56, 54};
+      for (int i = 0; i < 4; i++) drawSparkle(qx[i], qy[i], 1 + (int)(fabsf(sinf(ms / 200.0f + i * 1.5f)) * 2));
+    } break;
+    case 17:
+      if ((t % 4000) < 2400) drawSmall("meh", 104, 2);
+      break;
+    case 18: {
+      display.fillTriangle(24, 13, 29, 0, 38, 13, WHT);
+      display.fillTriangle(104, 13, 99, 0, 90, 13, WHT);
+      display.drawLine(34, 55, 64, 62, WHT); display.drawLine(64, 62, 94, 55, WHT);
+      display.drawLine(34, 56, 64, 63, WHT); display.drawLine(64, 63, 94, 56, WHT);
+    } break;
+    case 19:
+      for (int k = 0; k < 3; k++) {
+        display.drawLine(26 + k * 5, 58, 29 + k * 5, 53, WHT);
+        display.drawLine(92 + k * 5, 58, 95 + k * 5, 53, WHT);
+      }
+      break;
+    case 20: {
+      unsigned long ph = (ms / 26) % 200;
+      int y = 56 - (int)(ph * 54 / 200);
+      int x = 112 + (int)(sinf(ms / 230.0f) * 5);
+      drawHeart(x, y, 2 + (int)(ph * 3 / 200));
+    } break;
+    case 22:
+      if ((ms / 450) % 2) drawSmall("?", 108, 2, 3);
+      break;
+    case 23: {
+      uint32_t s = ms / 90;
+      for (int i = 0; i < 3; i++) {
+        int y = (s * 37 + i * 91) % 64, w = 20 + (s * 53 + i * 17) % 90, x = (s * 29 + i * 61) % 100;
+        display.fillRect(x, y, w, 1 + (s + i) % 3, (i % 2) ? WHT : BLK);
+      }
+      for (int i = 0; i < 14; i++) display.drawPixel((s * 13 + i * 57) % 128, (s * 7 + i * 31) % 64, WHT);
+    } break;
+    default: break;
+  }
+}
+
+unsigned long laughT = 0;
+
+void applyExpression(int e) {
+  expr = e;
+  exprT = millis();
+  laughT = 0;
+  roboEyes.setCyclops(OFF);
+  roboEyes.setCuriosity(OFF);
+  roboEyes.setWidth(36, 36);
+  roboEyes.setHeight(36, 36);
+  roboEyes.setMood(DEFAULT);
+  roboEyes.setPosition(DEFAULT);
+  roboEyes.setAutoblinker(ON, 3, 2);
+  roboEyes.setIdleMode(ON, 2, 2);
+  roboEyes.setHFlicker(OFF, 0);
+  roboEyes.setVFlicker(OFF, 0);
+  roboEyes.setSweat(OFF);
+  roboEyes.open();
+  switch (e) {
+    case 1: roboEyes.setMood(TIRED); break;
+    case 2: roboEyes.setMood(ANGRY); break;
+    case 3: roboEyes.setMood(HAPPY); break;
+    case 4:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setHeight(22, 22);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      break;
+    case 5:
+      roboEyes.setMood(TIRED);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      roboEyes.setVFlicker(ON, 1);
+      break;
+    case 6:
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setPosition(NW);
+      break;
+    case 7:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      break;
+    case 8:
+      roboEyes.setIdleMode(OFF, 2, 2);
+      break;
+    case 9:
+      roboEyes.setMood(TIRED);
+      roboEyes.setHeight(16, 16);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      break;
+    case 10:
+      roboEyes.setWidth(42, 42);
+      roboEyes.setHeight(46, 46);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      break;
+    case 11:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      break;
+    case 12:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      break;
+    case 13:
+    case 14:
+    case 16:
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      break;
+    case 15:
+      roboEyes.setWidth(30, 30);
+      roboEyes.setHeight(44, 44);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      roboEyes.setHFlicker(ON, 2);
+      roboEyes.setSweat(ON);
+      break;
+    case 17:
+      roboEyes.setMood(TIRED);
+      roboEyes.setHeight(24, 24);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      break;
+    case 18:
+      roboEyes.setMood(ANGRY);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      roboEyes.setHFlicker(ON, 1);
+      break;
+    case 19:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setWidth(34, 34);
+      roboEyes.setHeight(26, 26);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      break;
+    case 20:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      break;
+    case 21:
+      roboEyes.setCyclops(ON);
+      roboEyes.setWidth(56, 56);
+      roboEyes.setHeight(44, 44);
+      roboEyes.setCuriosity(ON);
+      break;
+    case 22:
+      roboEyes.setIdleMode(OFF, 2, 2);
+      break;
+    case 23:
+      roboEyes.setHFlicker(ON, 3);
+      roboEyes.setVFlicker(ON, 2);
+      roboEyes.setIdleMode(OFF, 2, 2);
+      roboEyes.setAutoblinker(OFF, 3, 2);
+      break;
+    default: break;
+  }
+}
+
+void expressionTick() {
+  unsigned long t = millis() - exprT;
+  switch (expr) {
+    case 6:
+      roboEyes.setPosition((t % 4200) < 3000 ? NW : W);
+      break;
+    case 7: {
+      int step = (t / 300) % 4;
+      roboEyes.setPosition(step == 0 ? W : (step == 2 ? E : DEFAULT));
+      bool low = (t / 150) % 2;
+      roboEyes.setHeight(low ? 28 : 36, low ? 28 : 36);
+    } break;
+    case 9: {
+      bool deep = (t % 6000) > 4000;
+      roboEyes.setHeight(deep ? 4 : 16, deep ? 4 : 16);
+    } break;
+    case 10: {
+      bool big = (t / 350) % 2;
+      roboEyes.setWidth(big ? 44 : 40, big ? 44 : 40);
+      roboEyes.setHeight(big ? 48 : 44, big ? 48 : 44);
+    } break;
+    case 11:
+      if (millis() - laughT > 2400) { laughT = millis(); roboEyes.anim_laugh(); }
+      break;
+    case 12: {
+      bool closed = (t % 2400) > 1800;
+      roboEyes.setHeight(36, closed ? 4 : 36);
+    } break;
+    case 17: {
+      unsigned long ph = t % 4000;
+      if (ph < 2400) roboEyes.setPosition(DEFAULT);
+      else {
+        static const uint8_t roll[8] = {W, NW, N, NE, E, SE, S, SW};
+        roboEyes.setPosition(roll[(ph - 2400) / 200]);
+      }
+    } break;
+    case 20:
+      roboEyes.setHeight(36, 4);
+      break;
+    case 22:
+      if (millis() - laughT > 2600) { laughT = millis(); roboEyes.anim_confused(); }
+      break;
+    default: break;
+  }
+}
+
+// ---------- Icons ----------
+void drawIconAny(int set, int i, int cx, int cy, float k, uint16_t c, uint16_t bg) {
+  auto u = [&](float v) { return (int)lroundf(v * k); };
+  auto cloud = [&](int x, int y, uint16_t col, int g) {
+    display.fillCircle(x - u(4), y + u(1), u(2.8f) + g, col);
+    display.fillCircle(x, y - u(1.2f), u(3.8f) + g, col);
+    display.fillCircle(x + u(4), y + u(0.8f), u(3) + g, col);
+    display.fillRect(x - u(4) - g, y + u(1), u(8) + 2 * g + 1, u(2.8f) + g, col);
+  };
+  auto ticks = [&](int x, int y, int ri) {
+    for (int q = 0; q < 4; q++) {
+      float an = q * PI / 2;
+      display.drawLine(x + sinf(an) * (ri - 1), y - cosf(an) * (ri - 1),
+                       x + sinf(an) * (ri - u(2)), y - cosf(an) * (ri - u(2)), c);
+    }
+  };
+
+  if (set == 0) {
+    switch (i) {
+      case 0: {
+        int R = u(6.5f), cc = cy + u(1), ri = R - max(1, u(1.2f));
+        display.fillCircle(cx - u(5), cc - u(5), u(2.3f), c);
+        display.fillCircle(cx + u(5), cc - u(5), u(2.3f), c);
+        display.fillCircle(cx, cc, R, c);
+        display.fillCircle(cx, cc, ri, bg);
+        ticks(cx, cc, ri);
+        float am = clkM * PI / 30.0f, ah = (clkH + clkM / 60.0f) * PI / 6.0f;
+        display.drawLine(cx, cc, cx + sinf(am) * (ri - 1), cc - cosf(am) * (ri - 1), c);
+        display.drawLine(cx, cc, cx + sinf(ah) * ri * 0.6f, cc - cosf(ah) * ri * 0.6f, c);
+        display.fillCircle(cx, cc, 1, c);
+        display.drawLine(cx - u(4.5f), cc + R, cx - u(6), cc + R + u(2), c);
+        display.drawLine(cx + u(4.5f), cc + R, cx + u(6), cc + R + u(2), c);
+      } break;
+      case 1: {
+        int sx = cx - u(3.5f), sy = cy - u(3.5f);
+        display.fillCircle(sx, sy, u(3), c);
+        float rot = millis() / 3000.0f;
+        for (int a = 0; a < 8; a++) {
+          float r = a * PI / 4 + rot;
+          display.drawLine(sx + cosf(r) * u(4.6f), sy + sinf(r) * u(4.6f),
+                           sx + cosf(r) * u(6.8f), sy + sinf(r) * u(6.8f), c);
+        }
+        int ccx = cx + u(2), ccy = cy + u(2.5f);
+        cloud(ccx, ccy, bg, 1);
+        cloud(ccx, ccy, c, 0);
+      } break;
+      case 2: {
+        int R = u(6.5f), cc = cy + u(1.5f), ri = R - max(1, u(1.2f));
+        display.fillRect(cx - u(1.5f), cc - R - u(2.4f), u(3) + 1, u(2), c);
+        display.drawLine(cx + u(4.6f), cc - u(4.6f), cx + u(6.6f), cc - u(6.6f), c);
+        display.drawLine(cx + u(5.2f), cc - u(4), cx + u(7.2f), cc - u(6), c);
+        display.fillCircle(cx, cc, R, c);
+        display.fillCircle(cx, cc, ri, bg);
+        ticks(cx, cc, ri);
+        float an = (millis() % 3000) / 3000.0f * 2 * PI;
+        display.drawLine(cx, cc, cx + sinf(an) * (ri - 1), cc - cosf(an) * (ri - 1), c);
+        display.fillCircle(cx, cc, 1, c);
+      } break;
+      case 3: {
+        float f = (millis() % 4000) / 4000.0f;
+        int tx = u(5), ty = u(6.5f);
+        display.fillRect(cx - u(6), cy - ty - u(2), u(12) + 1, max(1, u(1.8f)), c);
+        display.fillRect(cx - u(6), cy + ty + 1, u(12) + 1, max(1, u(1.8f)), c);
+        display.drawFastVLine(cx - u(6), cy - ty, 2 * ty + 1, c);
+        display.drawFastVLine(cx + u(6), cy - ty, 2 * ty + 1, c);
+        display.drawLine(cx - tx, cy - ty, cx, cy, c);
+        display.drawLine(cx + tx, cy - ty, cx, cy, c);
+        display.drawLine(cx - tx, cy + ty, cx, cy, c);
+        display.drawLine(cx + tx, cy + ty, cx, cy, c);
+        int w1 = (int)(tx * (1.0f - f)), h1 = (int)(ty * (1.0f - f));
+        if (h1 > 0) display.fillTriangle(cx - w1, cy - h1, cx + w1, cy - h1, cx, cy, c);
+        int w2 = (int)(tx * f), h2 = (int)(ty * f);
+        if (h2 > 0) display.fillTriangle(cx - w2, cy + ty, cx + w2, cy + ty, cx, cy + ty - h2, c);
+        if (f < 0.97f) display.drawLine(cx, cy, cx, cy + ty - h2, c);
+      } break;
+      case 4: {
+        display.fillRoundRect(cx - u(8), cy - u(4.5f), u(16), u(8.5f), u(3), c);
+        display.fillCircle(cx - u(5.5f), cy + u(3.5f), u(2.8f), c);
+        display.fillCircle(cx + u(5.5f), cy + u(3.5f), u(2.8f), c);
+        display.fillRect(cx - u(6.5f), cy - u(6), u(4), max(1, u(1.2f)), c);
+        display.fillRect(cx + u(2.5f), cy - u(6), u(4), max(1, u(1.2f)), c);
+        int dx = cx - u(4.5f), dy = cy - u(0.3f);
+        display.fillRect(dx - u(2), dy - u(0.7f), u(4), max(1, u(1.4f)), bg);
+        display.fillRect(dx - u(0.7f), dy - u(2), max(1, u(1.4f)), u(4), bg);
+        display.fillCircle(cx + u(5), cy - u(0.8f), max(1, u(1.1f)), bg);
+        display.fillCircle(cx + u(3), cy + u(1.2f), max(1, u(1.1f)), bg);
+        display.drawFastHLine(cx - u(1.5f), cy + u(0.5f), max(1, u(1.4f)), bg);
+        display.drawFastHLine(cx + u(0.3f), cy + u(0.5f), max(1, u(1.4f)), bg);
+      } break;
+      case 5: {
+        int q = max(5, u(6)), x0 = cx - u(8), y0 = cy - u(8);
+        int x1 = cx + u(8) - q + 1, y1 = cy + u(8) - q + 1;
+        int m = max(1, u(1.6f));
+        auto fnd = [&](int x, int y) {
+          display.drawRect(x, y, q, q, c);
+          display.fillRect(x + (q - m) / 2, y + (q - m) / 2, m, m, c);
+        };
+        fnd(x0, y0); fnd(x1, y0); fnd(x0, y1);
+        display.fillRect(x1, y1, m, m, c);
+        display.fillRect(x1 + 2 * m, y1, m, m, c);
+        display.fillRect(x1 + m, y1 + m, m, m, c);
+        display.fillRect(x1, y1 + 2 * m, m, m, c);
+        display.fillRect(x1 + 2 * m, y1 + 2 * m, m, m, c);
+        int span = max(2, 2 * u(8));
+        int yy = cy - u(8) + (int)((millis() / 40) % span);
+        display.drawFastHLine(cx - u(9), yy, u(18), c);
+      } break;
+    }
+  } else {
+    switch (i) {
+      case 0: {
+        int ox = cx - u(9), oy = cy - u(8);
+        bool a = (millis() / 180) % 2;
+        display.fillRect(ox + u(5), oy, u(5), u(4), c);
+        display.drawPixel(ox + u(6.8f), oy + u(1), bg);
+        display.fillRect(ox + u(8.5f), oy + u(3), u(1.5f), max(1, u(0.6f)), bg);
+        display.fillRect(ox + u(2.8f), oy + u(4), u(5.5f), u(5), c);
+        display.fillTriangle(ox, oy + u(4), ox + u(3.5f), oy + u(5), ox + u(3.5f), oy + u(8.5f), c);
+        display.fillRect(ox + u(8), oy + u(6.2f), u(1.5f), max(1, u(0.8f)), c);
+        display.fillRect(ox + u(3.6f), oy + u(9), u(1.5f), a ? u(3.5f) : u(2.2f), c);
+        display.fillRect(ox + u(6), oy + u(9), u(1.5f), a ? u(2.2f) : u(3.5f), c);
+        display.drawFastHLine(cx - u(9), cy + u(5), u(18), c);
+        int x0 = cx + u(5);
+        display.fillRect(x0 + u(1), cy - u(3), max(1, u(1.8f)), u(8), c);
+        display.fillRect(x0, cy - u(0.5f), max(1, u(1)), u(3), c);
+        display.fillRect(x0, cy + u(2), u(2), max(1, u(0.9f)), c);
+        display.fillRect(x0 + u(3), cy - u(1.5f), max(1, u(1)), u(3), c);
+        display.fillRect(x0 + u(1.5f), cy + u(1.2f), u(2), max(1, u(0.9f)), c);
+      } break;
+      case 1: {
+        int bx = cx - u(1.5f);
+        bool up = (millis() / 200) % 2;
+        display.fillTriangle(bx - u(5), cy - u(1), bx - u(8.5f), cy - u(3.5f), bx - u(5), cy + u(1.5f), c);
+        display.fillCircle(bx, cy, u(5.5f), c);
+        display.fillCircle(bx + u(2), cy - u(2), u(2), bg);
+        display.fillCircle(bx + u(2.6f), cy - u(2), max(1, u(0.9f)), c);
+        display.fillTriangle(bx + u(4.5f), cy - u(0.5f), bx + u(9), cy + u(0.8f), bx + u(4.5f), cy + u(3), c);
+        display.drawLine(bx + u(4.5f), cy + u(1.2f), bx + u(8), cy + u(1.2f), bg);
+        display.drawLine(bx - u(4), cy + u(1), bx - u(1), up ? cy - u(1) : cy + u(3), bg);
+        display.drawLine(bx - u(4), cy + u(2), bx - u(1), up ? cy : cy + u(4), bg);
+      } break;
+      case 2: {
+        int bh = max(2, u(3.2f)), gap = max(1, u(1.2f));
+        int yb = cy + u(4), ym = yb - bh - gap, yt = ym - bh - gap;
+        display.fillRect(cx - u(7), yb, u(14), bh, c);
+        display.fillRect(cx - u(5), ym, u(11), bh, c);
+        display.drawRect(cx - u(3), yt, u(7), bh, c);
+        int ay = yt - u(2.5f);
+        display.drawFastHLine(cx - u(3), ay, u(6), c);
+        display.fillTriangle(cx - u(3), ay, cx - u(1.5f), ay - u(1.3f), cx - u(1.5f), ay + u(1.3f), c);
+        display.fillTriangle(cx + u(3), ay, cx + u(1.5f), ay - u(1.3f), cx + u(1.5f), ay + u(1.3f), c);
+      } break;
+      case 3: {
+        int w = u(7), h = u(12);
+        int x0 = cx - w / 2, y0 = cy - h / 2;
+        int ww = max(1, u(1.3f)), wh = max(2, u(3));
+        display.fillRoundRect(x0, y0, w, h, u(2.5f), c);
+        display.fillRect(x0 + u(1.3f), y0 + u(2.8f), w - 2 * u(1.3f), u(2.3f), bg);
+        display.fillRect(x0 + u(1.3f), y0 + h - u(4.2f), w - 2 * u(1.3f), max(1, u(1.5f)), bg);
+        display.fillRect(x0 - ww, y0 + u(1.5f), ww, wh, c);
+        display.fillRect(x0 + w, y0 + u(1.5f), ww, wh, c);
+        display.fillRect(x0 - ww, y0 + h - u(1.5f) - wh, ww, wh, c);
+        display.fillRect(x0 + w, y0 + h - u(1.5f) - wh, ww, wh, c);
+        int off = (int)((millis() / 60) % 6);
+        display.drawFastVLine(cx - u(8.5f), cy - u(5) + off, u(3), c);
+        display.drawFastVLine(cx + u(8.5f), cy - u(5) + off, u(3), c);
+      } break;
+      case 4: {
+        display.fillTriangle(cx, cy - u(7), cx - u(4), cy + u(2), cx + u(4), cy + u(2), c);
+        display.fillTriangle(cx - u(2), cy, cx - u(8), cy + u(6), cx - u(2), cy + u(5), c);
+        display.fillTriangle(cx + u(2), cy, cx + u(8), cy + u(6), cx + u(2), cy + u(5), c);
+        display.fillCircle(cx, cy - u(2), max(1, u(1)), bg);
+        display.drawLine(cx, cy + u(3), cx, cy + u(7), c);
+        int by = (int)((millis() / 50) % 6);
+        display.drawFastVLine(cx - u(6), cy - u(7) - by, u(2) + 1, c);
+        display.drawFastVLine(cx + u(6), cy - u(7) - by, u(2) + 1, c);
+      } break;
+      case 5: {
+        display.drawCircle(cx, cy, u(7), c);
+        display.drawCircle(cx, cy, u(4.2f), c);
+        display.fillCircle(cx, cy, max(1, u(1.6f)), c);
+        display.drawFastHLine(cx - u(9), cy, u(5), c);
+        display.drawFastHLine(cx + u(4), cy, u(5), c);
+        display.drawFastVLine(cx, cy - u(9), u(5), c);
+        display.drawFastVLine(cx, cy + u(4), u(5), c);
+      } break;
+      case 6: {
+        int pw = max(2, u(2));
+        display.fillRect(cx - u(8), cy - u(5), pw, u(8), c);
+        display.fillRect(cx + u(8) - pw + 1, cy - u(2), pw, u(8), c);
+        display.fillRect(cx + u(2.5f), cy - u(1), pw, pw, c);
+        for (int q = -3; q <= 3; q++) display.drawPixel(cx - u(1), cy + u(q * 2.2f), c);
+      } break;
+    }
+  }
+}
+
+// ---------- Carousel menu ----------
+void drawStatusBar(int n, int idx) {
+  if (WiFi.status() == WL_CONNECTED) {
+    display.fillRect(0, 5, 2, 3, WHT); display.fillRect(3, 3, 2, 5, WHT); display.fillRect(6, 1, 2, 7, WHT);
+  } else {
+    display.drawLine(0, 1, 6, 7, WHT); display.drawLine(6, 1, 0, 7, WHT);
+  }
+  for (int i = 0; i < n; i++) {
+    int x = 64 + i * 8 - (n - 1) * 4;
+    if (i == idx) display.fillCircle(x, 4, 2, WHT);
+    else display.drawPixel(x, 4, WHT);
+  }
+  struct tm t;
+  if (getLocalTime(&t, 0)) {
+    char b[8];
+    int h = t.tm_hour % 12; if (h == 0) h = 12;
+    sprintf(b, "%d:%02d", h, t.tm_min);
+    drawSmall(b, 128 - strlen(b) * 6, 0);
+  }
+}
+
+void drawCarousel(const char* const* names, int n, int idx, int set) {
+  struct tm tt;
+  if (getLocalTime(&tt, 0)) { clkH = tt.tm_hour % 12; clkM = tt.tm_min; }
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  drawStatusBar(n, idx);
+  const int cy = 27, pitch = 42;
+  for (int r = -2; r <= 2; r++) {
+    int k = ((idx + r) % n + n) % n;
+    float pos = r + slideOff;
+    float a = fabsf(pos);
+    int cx = 64 + (int)(pos * pitch);
+    if (cx < -20 || cx > 148) continue;
+    int s = (int)(20 + (1 - fminf(a, 1.0f)) * 12);
+    float sc = s / 21.0f;
+    if (a < 0.5f) {
+      display.fillRoundRect(cx - s / 2, cy - s / 2, s, s, s / 4, WHT);
+      drawIconAny(set, k, cx, cy, sc, BLK, WHT);
+    } else {
+      display.drawRoundRect(cx - s / 2, cy - s / 2, s, s, s / 4, WHT);
+      drawIconAny(set, k, cx, cy, sc, WHT, BLK);
+    }
+  }
+  drawCentered(names[idx], 61, &FreeSansBold9pt7b);
+  display.display();
+}
+
+// ---------- CLOCK ----------
+void drawClock() {
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  struct tm t;
+  if (!getLocalTime(&t, 0)) {
+    drawCentered(WiFi.status() == WL_CONNECTED ? "Syncing time" : "Connecting WiFi", 22, NULL);
+    int dots = (millis() / 400) % 4;
+    for (int i = 0; i < dots; i++) display.fillCircle(52 + i * 8, 44, 2, WHT);
+    display.display();
+    return;
+  }
+  char buf[20];
+  strftime(buf, sizeof(buf), "%a, %d %b", &t);
+  drawCentered(buf, 2, NULL);
+  display.drawFastHLine(0, 12, 128, WHT);
+
+  int h12 = t.tm_hour % 12; if (h12 == 0) h12 = 12;
+  sprintf(buf, "%d:%02d", h12, t.tm_min);
+  drawCentered(buf, 46, &FreeSansBold18pt7b, 48);
+
+  drawSmall(t.tm_hour >= 12 ? "PM" : "AM", 103, 20);
+  sprintf(buf, "%02d", t.tm_sec);
+  drawSmall(buf, 100, 32, 2);
+
+  display.drawRect(0, 54, 128, 8, WHT);
+  display.fillRect(2, 56, (t.tm_sec * 124) / 60, 4, WHT);
+  display.display();
+}
+
+// ---------- WEATHER ----------
+String wTemp = "", wCond = "", wHum = "";
+bool wOk = false;
+unsigned long wLast = 0;
+
+void fetchWeather() {
+  wLast = millis();
+  if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  String url = String("https://wttr.in/") + CITY + "?m&format=%t;%C;%h";
+  if (http.begin(client, url)) {
+    http.addHeader("User-Agent", "curl/8.0");
+    if (http.GET() == 200) {
+      String body = http.getString();
+      int a = body.indexOf(';'), b = body.indexOf(';', a + 1);
+      if (a > 0 && b > a) {
+        String t = body.substring(0, a);
+        wTemp = "";
+        for (unsigned i = 0; i < t.length(); i++)
+          if (isDigit(t[i]) || t[i] == '-') wTemp += t[i];
+        String c = body.substring(a + 1, b);
+        wCond = "";
+        for (unsigned i = 0; i < c.length(); i++)
+          if ((uint8_t)c[i] < 128) wCond += c[i];
+        wCond.trim();
+        wHum = body.substring(b + 1);
+        wHum.trim();
+        wOk = true;
+      }
+    }
+    http.end();
+  }
+}
+
+void drawWeatherIcon(int cx, int cy, String cond) {
+  cond.toLowerCase();
+  if (cond.indexOf("sun") >= 0 || cond.indexOf("clear") >= 0) {
+    display.fillCircle(cx, cy, 6, WHT);
+    for (int i = 0; i < 8; i++) {
+      float a = i * PI / 4;
+      display.drawLine(cx + cosf(a) * 9, cy + sinf(a) * 9, cx + cosf(a) * 13, cy + sinf(a) * 13, WHT);
+    }
+  } else {
+    display.fillCircle(cx - 7, cy + 2, 6, WHT);
+    display.fillCircle(cx + 1, cy - 3, 8, WHT);
+    display.fillCircle(cx + 9, cy + 3, 5, WHT);
+    display.fillRect(cx - 7, cy + 2, 17, 7, WHT);
+    if (cond.indexOf("rain") >= 0 || cond.indexOf("drizzle") >= 0 || cond.indexOf("shower") >= 0)
+      for (int i = 0; i < 3; i++) display.drawLine(cx - 6 + i * 7, cy + 12, cx - 8 + i * 7, cy + 16, WHT);
+  }
+}
+
+void drawWeather() {
+  display.clearDisplay();
+  drawTitle("WEATHER");
+  drawSmall(CITY, 128 - strlen(CITY) * 6, 0);
+  if (!wOk) {
+    drawCentered(WiFi.status() == WL_CONNECTED ? "Fetching..." : "No WiFi", 34, &FreeSans9pt7b);
+    display.display();
+    return;
+  }
+  display.setFont(&FreeSansBold18pt7b);
+  display.setTextSize(1);
+  display.setCursor(2, 44);
+  display.print(wTemp);
+  int x = display.getCursorX();
+  display.drawCircle(x + 5, 23, 3, WHT);
+  display.setFont(&FreeSansBold12pt7b);
+  display.setCursor(x + 11, 44);
+  display.print("C");
+  drawWeatherIcon(102, 28, wCond);
+  drawSmall(("Hum " + wHum).c_str(), 80, 44);
+  drawSmall(wCond.substring(0, 21).c_str(), 0, 54);
+  display.display();
+}
+
+// ---------- STOPWATCH ----------
+int swState = 0;
+unsigned long swStart = 0, swElapsed = 0;
+
+void drawStopwatch() {
+  display.clearDisplay();
+  drawTitle("STOPWATCH");
+  unsigned long e = (swState == 1) ? millis() - swStart : swElapsed;
+  char buf[12];
+  sprintf(buf, "%02d:%02d.%d", (int)((e / 60000) % 100), (int)((e / 1000) % 60), (int)((e / 100) % 10));
+  drawCentered(buf, 36, &FreeSansBold12pt7b);
+  if (swState == 1 && (millis() / 500) % 2) display.fillCircle(122, 5, 3, WHT);
+  if (swState == 0) drawBigButton("START", 0);
+  else if (swState == 1) drawBigButton("STOP", 1);
+  else drawBigButton("RESET", 2);
+  display.display();
+}
+
+// ---------- TIMER ----------
+enum { T_SET, T_RUN, T_DONE };
+int tState = T_SET, tMins = 0;
+unsigned long tEnd = 0, tTotal = 0;
+
+void startTimer() {
+  tState = T_RUN;
+  tTotal = tMins * 60000UL;
+  tEnd = millis() + tTotal;
+}
+
+void drawTimer() {
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  if (tState == T_RUN && millis() >= tEnd) tState = T_DONE;
+
+  if (tState == T_DONE) {
+    bool inv = (millis() / 500) % 2;
+    if (inv) display.fillRect(0, 0, 128, 64, WHT);
+    display.setTextColor(inv ? BLK : WHT);
+    drawCentered("TIME UP!", 38, &FreeSansBold12pt7b);
+    display.display();
+    return;
+  }
+
+  drawTitle("TIMER");
+  char buf[12];
+  if (tState == T_SET) {
+    sprintf(buf, "%02d:00", tMins);
+    drawCentered(buf, 40, &FreeSansBold18pt7b);
+    drawChip(2, 48, 58, "TAP +1", false, false);
+    drawChip(66, 48, 60, "HOLD", tMins > 0, true);
+  } else {
+    unsigned long left = tEnd - millis();
+    unsigned long r = left / 1000 + 1;
+    sprintf(buf, "%02d:%02d", (int)(r / 60), (int)(r % 60));
+    drawCentered(buf, 40, &FreeSansBold18pt7b);
+    display.drawRoundRect(4, 44, 120, 6, 3, WHT);
+    int fw = (int)(120UL * left / tTotal);
+    if (fw > 3) display.fillRoundRect(4, 44, fw, 6, 3, WHT);
+    drawChip(19, 50, 90, "TAP TO CANCEL", false, false);
+  }
+  display.display();
+}
+
+// ---------- CONNECT (QR) ----------
+int connPage = 0;
+const char* const QR_URL[4] = {
+  "https://instagram.com/arduino__tech",
+  "https://github.com/DhanushgowdaS",
+  "https://www.linkedin.com/in/dhanush-s-b82a4a402",
+  "https://youtube.com/@arduinotech-e"
+};
+
+void drawQR(const char* text, int ox, int oy) {
+  qrcode_initText(&qrc, qrBuf, 3, ECC_LOW, text);
+  for (uint8_t y = 0; y < qrc.size; y++)
+    for (uint8_t x = 0; x < qrc.size; x++)
+      if (qrcode_getModule(&qrc, x, y)) display.fillRect(ox + x * 2, oy + y * 2, 2, 2, BLK);
+}
+
+void drawIpLines(String ip, int x, int y) {
+  int p = ip.indexOf('.');
+  if (p >= 0) p = ip.indexOf('.', p + 1);
+  if (p < 0) { drawSmall(ip.c_str(), x, y); return; }
+  drawSmall(ip.substring(0, p + 1).c_str(), x, y);
+  drawSmall(ip.substring(p + 1).c_str(), x, y + 9);
+}
+
+void drawConnect() {
+  static const char* const T[4] = {"INSTAGRAM", "GITHUB", "LINKEDIN", "YOUTUBE"};
+  static const char* const A[4] = {"@arduino__", "Dhanush", "Dhanush S", "@arduino"};
+  static const char* const B[4] = {"tech", "gowdaS", "", "tech-e"};
+  display.clearDisplay();
+  display.fillRect(0, 0, 128, 64, WHT);
+  display.setTextColor(BLK);
+  bool sta = (WiFi.status() == WL_CONNECTED);
+  String staIp = sta ? WiFi.localIP().toString() : String("");
+  const char* title = "";
+  const char* l1 = "";
+  const char* l2 = "";
+  bool ipMode = false;
+
+  if (connPage == 0) {
+    String q = String("WIFI:T:WPA;S:") + AP_NAME + ";P:" + AP_PASS + ";;";
+    drawQR(q.c_str(), 4, 3);
+    title = "JOIN WIFI"; l1 = "pass:"; l2 = AP_PASS;
+  } else if (connPage <= 4) {
+    int k = connPage - 1;
+    drawQR(QR_URL[k], 4, 3);
+    title = T[k]; l1 = A[k]; l2 = B[k];
+  } else if (sta) {
+    String q = "http://" + staIp;
+    drawQR(q.c_str(), 4, 3);
+    title = "DASHBOARD"; ipMode = true;
+  } else {
+    drawSmall("Router WiFi", 4, 22);
+    drawSmall("not connected", 4, 32);
+    title = "DASHBOARD"; l1 = "no WiFi";
+  }
+
+  drawSmall("ARDUINO", 68, 2);
+  drawSmall("TECH", 68, 11);
+  display.drawFastHLine(66, 21, 62, BLK);
+  drawSmall(title, 68, 25);
+  drawSmall(title, 69, 25);
+  if (ipMode) drawIpLines(staIp, 68, 36);
+  else { drawSmall(l1, 68, 36); drawSmall(l2, 68, 45); }
+  char h[14];
+  if (connPage == 0 && WiFi.softAPgetStationNum() > 0) strcpy(h, "PHONE OK");
+  else sprintf(h, "%d/6 TAP>", connPage + 1);
+  drawSmall(h, 68, 55);
+  display.display();
+}
+
+// ---------- TEXT MODE ----------
+String txtStr = "ArduinoTech";
+bool txtScroll = false;
+unsigned long txtT = 0;
+
+int wrapLines(const String& s, int cpl, String* out, int maxL) {
+  int n = 0, i = 0, len = s.length();
+  String cur = "";
+  while (i < len) {
+    int j = i;
+    while (j < len && s[j] != ' ') j++;
+    String w = s.substring(i, j);
+    i = j + 1;
+    while ((int)w.length() > cpl) {
+      if (cur.length()) { if (n >= maxL) return -1; out[n++] = cur; cur = ""; }
+      if (n >= maxL) return -1;
+      out[n++] = w.substring(0, cpl);
+      w = w.substring(cpl);
+    }
+    if (cur.length() == 0) cur = w;
+    else if ((int)(cur.length() + 1 + w.length()) <= cpl) cur += " " + w;
+    else { if (n >= maxL) return -1; out[n++] = cur; cur = w; }
+  }
+  if (cur.length()) { if (n >= maxL) return -1; out[n++] = cur; }
+  return n;
+}
+
+void drawTextMode() {
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  display.drawRoundRect(0, 0, 128, 64, 6, WHT);
+  int n = txtStr.length();
+  if (txtScroll) {
+    int tw = n * 18;
+    int pos = (int)(((millis() - txtT) * 70UL / 1000UL) % (unsigned long)(tw + 128));
+    drawSmall(txtStr.c_str(), 128 - pos, 20, 3);
+  } else {
+    String ln[7];
+    for (int s = 4; s >= 1; s--) {
+      int cpl = 120 / (6 * s), maxL = 56 / (8 * s);
+      int cnt = wrapLines(txtStr, cpl, ln, maxL);
+      if (cnt > 0) {
+        int y0 = (64 - cnt * 8 * s) / 2;
+        for (int i = 0; i < cnt; i++) {
+          int x = (128 - (int)ln[i].length() * 6 * s) / 2;
+          drawSmall(ln[i].c_str(), x, y0 + i * 8 * s, s);
+        }
+        break;
+      }
+    }
+  }
+  display.display();
+}
+
+// ---------- DRAW PAD MODE ----------
+void drawPadMode() {
+  display.clearDisplay();
+  display.drawBitmap(0, 0, padCv.getBuffer(), 128, 64, WHT);
+  display.display();
+}
+
+void padLine(int x0, int y0, int x1, int y1, int pw, bool er) {
+  uint16_t col = er ? 0 : 1;
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+  int err = dx + dy, h = pw / 2;
+  while (true) {
+    padCv.fillRect(x0 - h, y0 - h, pw, pw, col);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+
+// ---------- GAME OVER PANEL ----------
+void drawGameOver(int score, int best, bool isNew, unsigned long since) {
+  if (since < 600) return;
+  unsigned long tt = since - 600;
+  float p = tt >= 300 ? 1.0f : tt / 300.0f;
+  p = 1 - (1 - p) * (1 - p);
+  int oy = (int)(-64 * (1 - p));
+
+  display.fillRoundRect(2, 1 + oy, 124, 62, 8, BLK);
+  display.drawRoundRect(2, 1 + oy, 124, 62, 8, WHT);
+
+  int16_t x1, y1; uint16_t w, h;
+  display.setFont(&FreeSansBold9pt7b);
+  display.setTextSize(1);
+  display.getTextBounds("GAME OVER", 0, 0, &x1, &y1, &w, &h);
+  int pw = w + 18;
+  display.fillRoundRect(64 - pw / 2, 5 + oy, pw, 17, 8, WHT);
+  display.setTextColor(BLK);
+  display.setCursor(64 - w / 2 - x1, 18 + oy);
+  display.print("GAME OVER");
+  display.setTextColor(WHT);
+
+  display.drawFastVLine(64, 26 + oy, 20, WHT);
+  drawCentered("SCORE", 24 + oy, NULL, 36);
+  drawCentered((isNew && (millis() / 400) % 2) ? "NEW BEST" : "BEST", 24 + oy, NULL, 92);
+  char b[12];
+  sprintf(b, "%d", score);
+  drawCentered(b, 44 + oy, &FreeSansBold9pt7b, 36);
+  sprintf(b, "%d", best);
+  drawCentered(b, 44 + oy, &FreeSansBold9pt7b, 92);
+  drawChip(34, 48 + oy, 60, "RETRY", true, true);
+}
+
+void drawStartHint(const char* l1) {
+  display.fillRoundRect(4, 16, 120, 30, 5, BLK);
+  display.drawRoundRect(4, 16, 120, 30, 5, WHT);
+  display.setTextColor(WHT);
+  drawCentered(l1, 21, NULL);
+  drawCentered(joyAlive() ? "GET READY!" : "USE PHONE JOYSTICK", 33, NULL);
+}
+
+bool boxHit(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh) {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+
+// ---------- GAME: DINO ----------
+#define GY 56
+#define DX 10
+
+const char* const DINO_BODY[16] = {
+  "..........#######...",
+  ".........#########..",
+  ".........##o######..",
+  ".........#########..",
+  ".........#########..",
+  ".........######.....",
+  ".........#####......",
+  "#........#####......",
+  "#.......######......",
+  "##.....#######.#....",
+  "###...########.##...",
+  "####.#########......",
+  ".###########........",
+  "..##########........",
+  "...#########........",
+  "....########........"
+};
+const char* const LEG_AIR[4] = {
+  ".....###..###.......",
+  ".....##....##.......",
+  ".....##....##.......",
+  ".....###...###......"
+};
+const char* const LEG_A[4] = {
+  ".....###..###.......",
+  ".....##...###.......",
+  ".....##.............",
+  ".....###............"
+};
+const char* const LEG_B[4] = {
+  ".....###..###.......",
+  ".....###...##.......",
+  "...........##.......",
+  "...........###......"
+};
+const char* const DUCK_BODY[9] = {
+  "................#######.",
+  "...............#########",
+  "...............##o######",
+  "...............#########",
+  "..........##############",
+  "#.......############....",
+  "##.....#############....",
+  "###...##############....",
+  ".##############........."
+};
+const char* const DUCK_LA[2] = {
+  "......##....##..........",
+  "......###..............."
+};
+const char* const DUCK_LB[2] = {
+  "......##....##..........",
+  "............###........."
+};
+const char* const CACT_S[16] = {
+  "...###...",
+  "...###..#",
+  "...###..#",
+  "...###..#",
+  "...###..#",
+  "...######",
+  "#..###...",
+  "#..###...",
+  "#..###...",
+  "######...",
+  "...###...",
+  "...###...",
+  "...###...",
+  "...###...",
+  "...###...",
+  "...###..."
+};
+const char* const CACT_L[22] = {
+  ".....##......",
+  "....####.....",
+  "....####...##",
+  "....####...##",
+  "....####...##",
+  "....####...##",
+  "....#########",
+  "##..####.....",
+  "##..####.....",
+  "##..####.....",
+  "##..####.....",
+  "########.....",
+  "....####.....",
+  "....####.....",
+  "....####.....",
+  "....####.....",
+  "....####.....",
+  "....####.....",
+  "....####.....",
+  "....####.....",
+  "....####.....",
+  "....####....."
+};
+
+void drawSpr(int x, int y, const char* const* rows, int n) {
+  for (int r = 0; r < n; r++) {
+    const char* s = rows[r];
+    int c = 0;
+    while (s[c]) {
+      if (s[c] == '#') {
+        int st = c;
+        while (s[c] == '#') c++;
+        display.drawFastHLine(x + st, y + r, c - st, WHT);
+      } else {
+        if (s[c] == 'o') display.drawPixel(x + c, y + r, BLK);
+        c++;
+      }
+    }
+  }
+}
+
+struct Obs { bool on; uint8_t kind; uint8_t cnt; float x; int w; int h; int y; };
+struct Dust { float x, y, vx, vy; uint8_t life; };
+Obs obs[3];
+Dust dust[8];
+float dY, dV, dSpeed, dScore, dDist, dNextGap, groundOff, cloudX[3];
+int cloudY[3], dHi = 0, dFrame, dLastHundred;
+bool dDead, dStarted, dInv, dNew = false;
+unsigned long dDeadAt, dFlashUntil;
+
+void addDust(int n) {
+  for (int i = 0; i < 8 && n > 0; i++) {
+    if (dust[i].life) continue;
+    dust[i].x = DX + 4; dust[i].y = GY - 1;
+    dust[i].vx = -(0.8f + random(0, 12) / 10.0f);
+    dust[i].vy = -(random(0, 10) / 10.0f);
+    dust[i].life = 6 + random(4);
+    n--;
+  }
+}
+
+void resetDino() {
+  dY = 0; dV = 0; dSpeed = 3.2f; dScore = 0; dDist = 0; dNextGap = 80;
+  dDead = false; dStarted = false; dInv = false; dFrame = 0; dLastHundred = 0; dFlashUntil = 0;
+  dNew = false;
+  groundOff = 0;
+  for (int i = 0; i < 3; i++) obs[i].on = false;
+  for (int i = 0; i < 8; i++) dust[i].life = 0;
+  cloudX[0] = 20; cloudX[1] = 70; cloudX[2] = 115;
+  cloudY[0] = 14; cloudY[1] = 22; cloudY[2] = 16;
+  display.invertDisplay(false);
+}
+
+void spawnObs() {
+  for (int i = 0; i < 3; i++) {
+    if (obs[i].on) continue;
+    Obs &o = obs[i];
+    o.on = true; o.x = 128;
+    int r = random(100);
+    if (dScore > 250 && r < 22) {
+      static const int by[3] = {40, 30, 18};
+      o.kind = 2; o.cnt = 1; o.w = 24; o.h = 9; o.y = by[random(3)];
+    } else if (r < 62) {
+      int mc = (dSpeed >= 4.2f) ? 3 : 2;
+      o.kind = 0; o.cnt = random(1, mc + 1); o.w = o.cnt * 10 - 1; o.h = 16; o.y = 0;
+    } else {
+      int mc = (dSpeed >= 4.8f) ? 2 : 1;
+      o.kind = 1; o.cnt = random(1, mc + 1); o.w = o.cnt * 14 - 1; o.h = 22; o.y = 0;
+    }
+    dDist = 0;
+    dNextGap = o.w + dSpeed * 20 + random(25, 90);
+    return;
+  }
+}
+
+void drawDino(int x, int y, bool duck, int f, bool dead) {
+  if (!duck) {
+    drawSpr(x, y, DINO_BODY, 16);
+    drawSpr(x, y + 16, f == 0 ? LEG_A : (f == 1 ? LEG_B : LEG_AIR), 4);
+    if (dead) {
+      display.drawPixel(x + 10, y + 1, BLK); display.drawPixel(x + 12, y + 1, BLK);
+      display.drawPixel(x + 11, y + 2, BLK);
+      display.drawPixel(x + 10, y + 3, BLK); display.drawPixel(x + 12, y + 3, BLK);
+    } else if ((millis() % 3200) < 130) display.drawPixel(x + 11, y + 2, WHT);
+  } else {
+    drawSpr(x, y, DUCK_BODY, 9);
+    drawSpr(x, y + 9, f == 1 ? DUCK_LB : DUCK_LA, 2);
+    if (dead) {
+      display.drawPixel(x + 16, y + 1, BLK); display.drawPixel(x + 18, y + 1, BLK);
+      display.drawPixel(x + 17, y + 2, BLK);
+      display.drawPixel(x + 16, y + 3, BLK); display.drawPixel(x + 18, y + 3, BLK);
+    } else if ((millis() % 3200) < 130) display.drawPixel(x + 17, y + 2, WHT);
+  }
+}
+
+void drawBird(int x, int y, int f) {
+  display.fillRect(x + 3, y + 5, 11, 4, WHT);
+  display.fillTriangle(x, y + 4, x + 4, y + 5, x + 4, y + 8, WHT);
+  display.fillRect(x + 13, y + 4, 5, 4, WHT);
+  display.fillTriangle(x + 14, y + 4, x + 16, y + 1, x + 17, y + 4, WHT);
+  display.fillTriangle(x + 18, y + 5, x + 23, y + 6, x + 18, y + 8, WHT);
+  display.drawPixel(x + 15, y + 5, BLK);
+  if (f == 0) display.fillTriangle(x + 5, y + 5, x + 12, y + 5, x + 8, y - 3, WHT);
+  else display.fillTriangle(x + 5, y + 9, x + 12, y + 9, x + 8, y + 15, WHT);
+}
+
+void drawCloud(int x, int y) {
+  display.drawRoundRect(x + 4, y, 8, 6, 2, WHT);
+  display.fillRoundRect(x, y + 3, 16, 5, 2, BLK);
+  display.drawRoundRect(x, y + 3, 16, 5, 2, WHT);
+}
+
+void runDino() {
+  if (pressedEdge || joyUpEdge) {
+    if (dDead) {
+      if (millis() - dDeadAt > 900) { resetDino(); dStarted = true; dV = 8.8f; }
+    } else {
+      dStarted = true;
+      if (dY == 0 && dV == 0) dV = 8.8f;
+    }
+  }
+  if (millis() - lastStep < 33) return;
+  lastStep = millis();
+
+  bool down = (touching && holdMs > 150) || joyB || joyY > 50;
+  bool duck = dStarted && !dDead && dY == 0 && dV == 0 && ((touching && holdMs > 200) || joyB || joyY > 50);
+
+  if (dStarted && !dDead) {
+    if (dY > 0 || dV > 0) {
+      dY += dV;
+      dV -= down ? 2.8f : 1.0f;
+      if (dY <= 0) { dY = 0; dV = 0; addDust(4); }
+    } else if (!duck && (dFrame % 4) == 0) addDust(1);
+
+    dSpeed = fminf(dSpeed + 0.0016f, 7.0f);
+    groundOff += dSpeed; if (groundOff >= 128) groundOff -= 128;
+    for (int i = 0; i < 3; i++) {
+      cloudX[i] -= dSpeed * 0.25f;
+      if (cloudX[i] < -20) { cloudX[i] = 128 + random(0, 50); cloudY[i] = random(14, 30); }
+    }
+    for (int i = 0; i < 8; i++) {
+      if (!dust[i].life) continue;
+      dust[i].x += dust[i].vx; dust[i].y += dust[i].vy; dust[i].life--;
+    }
+    dScore += dSpeed * 0.1f;
+    dFrame++;
+    int hund = (int)dScore / 100;
+    if (hund > dLastHundred) { dLastHundred = hund; dFlashUntil = millis() + 600; }
+    bool inv = (((int)dScore / 700) % 2) == 1;
+    if (inv != dInv) { dInv = inv; display.invertDisplay(inv); }
+
+    dDist += dSpeed;
+    if (dDist >= dNextGap) spawnObs();
+    int dyTop = GY - 20 - (int)dY;
+    for (int i = 0; i < 3; i++) {
+      if (!obs[i].on) continue;
+      obs[i].x -= dSpeed + (obs[i].kind == 2 ? 0.5f : 0);
+      if (obs[i].x + obs[i].w < 0) { obs[i].on = false; continue; }
+      int ox = (int)obs[i].x, bx, by, bw, bh;
+      if (obs[i].kind == 2) { bx = ox + 3; by = obs[i].y + 3; bw = obs[i].w - 6; bh = 7; }
+      else { bx = ox + 1; by = GY - obs[i].h + 2; bw = obs[i].w - 2; bh = obs[i].h - 2; }
+      bool hit;
+      if (duck) hit = boxHit(DX + 3, GY - 10, 19, 9, bx, by, bw, bh);
+      else hit = boxHit(DX + 10, dyTop + 1, 8, 7, bx, by, bw, bh) || boxHit(DX + 4, dyTop + 8, 9, 10, bx, by, bw, bh);
+      if (hit) {
+        dDead = true; dDeadAt = millis();
+        dNew = ((int)dScore > dHi);
+        if (dNew) dHi = (int)dScore;
+      }
+    }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  if (!dInv) {
+    static const uint8_t stx[6] = {12, 40, 66, 90, 27, 118};
+    static const uint8_t sty[6] = {10, 18, 8, 24, 30, 30};
+    for (int i = 0; i < 6; i++) if (((millis() / 350) + i) % 5) display.drawPixel(stx[i], sty[i], WHT);
+    display.fillCircle(104, 17, 5, WHT);
+    display.fillCircle(107, 16, 4, BLK);
+  }
+  for (int i = 0; i < 3; i++) drawCloud((int)cloudX[i], cloudY[i]);
+  display.drawFastHLine(0, GY, 128, WHT);
+  for (int k = 0; k < 14; k++) {
+    int pxx = (((k * 37 + 11) - (int)groundOff) % 128 + 128) % 128;
+    display.drawFastHLine(pxx, GY + 2 + (k % 3) * 2, 1 + (k % 3), WHT);
+  }
+  for (int i = 0; i < 3; i++) {
+    if (!obs[i].on) continue;
+    if (obs[i].kind == 2) drawBird((int)obs[i].x, obs[i].y, (dFrame / 4) % 2);
+    else if (obs[i].kind == 0) for (int c = 0; c < obs[i].cnt; c++) drawSpr((int)obs[i].x + c * 10, GY - 16, CACT_S, 16);
+    else for (int c = 0; c < obs[i].cnt; c++) drawSpr((int)obs[i].x + c * 14, GY - 22, CACT_L, 22);
+  }
+  for (int i = 0; i < 8; i++) if (dust[i].life) display.drawPixel((int)dust[i].x, (int)dust[i].y, WHT);
+  int f = (dY > 0 || !dStarted || dDead) ? 2 : (dFrame / 3) % 2;
+  if (duck) drawDino(DX, GY - 11, true, f, false);
+  else drawDino(DX, GY - 20 - (int)dY, false, f, dDead);
+
+  char b[12];
+  if (dHi > 0) { sprintf(b, "HI %05d", dHi); drawSmall(b, 40, 0); }
+  if (!(millis() < dFlashUntil && (millis() / 120) % 2)) { sprintf(b, "%05d", (int)dScore); drawSmall(b, 92, 0); }
+  if (!dStarted) drawCentered("TOUCH TO START", 24, NULL);
+  if (dDead) drawGameOver((int)dScore, dHi, dNew, millis() - dDeadAt);
+  drawExitBar();
+  display.display();
+}
+
+// ---------- GAME: FLAPPY ----------
+#define FX 28
+#define PW 14
+#define FGAP 26
+struct Pipe { float x; int gy; bool sc; };
+Pipe pipes[3];
+float fy, fvy;
+int fScore, fBest = 0;
+bool fDead, fStarted, fNew = false;
+unsigned long fDeadAt;
+
+void resetFlappy() {
+  fy = 28; fvy = 0; fScore = 0; fDead = false; fStarted = false; fNew = false;
+  for (int i = 0; i < 3; i++) { pipes[i].x = 150 + i * 58; pipes[i].gy = random(8, 31); pipes[i].sc = false; }
+}
+
+void killFlappy() {
+  if (fDead) return;
+  fDead = true; fDeadAt = millis();
+  fNew = (fScore > fBest);
+  if (fNew) fBest = fScore;
+}
+
+void runFlappy() {
+  if (pressedEdge || joyUpEdge) {
+    if (fDead) { if (millis() - fDeadAt > 900) resetFlappy(); }
+    else { fStarted = true; fvy = -2.9f; }
+  }
+  if (millis() - lastStep < 33) return;
+  lastStep = millis();
+
+  if (!fStarted) fy = 28 + sinf(millis() / 180.0f) * 3;
+  if (fStarted && !fDead) {
+    fvy += 0.25f; if (fvy > 4) fvy = 4;
+    fy += fvy;
+    if (fy < 4) { fy = 4; fvy = 0; }
+    if (fy > 59) killFlappy();
+    for (int i = 0; i < 3; i++) pipes[i].x -= 1.8f;
+    for (int i = 0; i < 3; i++) {
+      if (pipes[i].x < -16) {
+        float m = 0;
+        for (int j = 0; j < 3; j++) m = fmaxf(m, pipes[j].x);
+        pipes[i].x = m + 58; pipes[i].gy = random(8, 31); pipes[i].sc = false;
+      }
+    }
+    for (int i = 0; i < 3; i++) {
+      Pipe &p = pipes[i];
+      if (!p.sc && p.x + PW < FX) { p.sc = true; fScore++; }
+      if (FX + 4 > p.x && FX - 4 < p.x + PW && (fy - 3 < p.gy || fy + 3 > p.gy + FGAP)) killFlappy();
+    }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  for (int i = 0; i < 3; i++) {
+    int x = (int)pipes[i].x, gy = pipes[i].gy;
+    display.fillRect(x + 1, 0, PW - 2, gy - 4, WHT);
+    display.fillRect(x, gy - 4, PW, 4, WHT);
+    display.fillRect(x, gy + FGAP, PW, 4, WHT);
+    display.fillRect(x + 1, gy + FGAP + 4, PW - 2, 64, WHT);
+    display.drawFastVLine(x + 3, 0, gy - 4, BLK);
+    display.drawFastVLine(x + 3, gy + FGAP + 4, 40, BLK);
+  }
+  int by = (int)fy;
+  display.fillCircle(FX, by, 4, WHT);
+  display.drawPixel(FX + 2, by - 1, BLK);
+  display.fillTriangle(FX + 4, by, FX + 8, by + 1, FX + 4, by + 2, WHT);
+  display.drawLine(FX - 3, by, FX - 1, by + ((millis() / 100) % 2 ? 2 : -2), BLK);
+  char b[16];
+  sprintf(b, "%d", fScore);
+  display.fillRect(0, 0, 40, 9, BLK);
+  drawSmall(b, 0, 0);
+  if (!fStarted) drawCentered("TOUCH TO FLAP", 50, NULL);
+  if (fDead) drawGameOver(fScore, fBest, fNew, millis() - fDeadAt);
+  drawExitBar();
+  display.display();
+}
+
+// ---------- GAME: STACK ----------
+int stX[9], stW[9], stN, cw, dir, sScore, sBest = 0;
+float cx;
+bool sDead, sNew = false;
+unsigned long sDeadAt, perfectUntil;
+
+void resetStack() {
+  stN = 1; stX[0] = 44; stW[0] = 40; cw = 40; cx = 0; dir = 1;
+  sScore = 0; sDead = false; sNew = false; perfectUntil = 0;
+}
+
+void dropBlock() {
+  int lastX = stX[stN - 1], lastW = stW[stN - 1];
+  int cl = (int)cx;
+  int left = cl > lastX ? cl : lastX;
+  int rA = cl + cw, rB = lastX + lastW;
+  int right = rA < rB ? rA : rB;
+  int ov = right - left;
+  if (ov <= 0) {
+    sDead = true; sDeadAt = millis();
+    sNew = (sScore > sBest);
+    if (sNew) sBest = sScore;
+    return;
+  }
+  if (abs(cl - lastX) <= 2) { left = lastX; ov = lastW; perfectUntil = millis() + 700; }
+  if (stN >= 8) {
+    for (int i = 0; i < 7; i++) { stX[i] = stX[i + 1]; stW[i] = stW[i + 1]; }
+    stN = 7;
+  }
+  stX[stN] = left; stW[stN] = ov; stN++;
+  cw = ov; sScore++;
+  if (sScore % 2) { cx = 0; dir = 1; } else { cx = 128 - cw; dir = -1; }
+}
+
+void runStack() {
+  if (pressedEdge || joyUpEdge) {
+    if (sDead) { if (millis() - sDeadAt > 900) resetStack(); }
+    else dropBlock();
+  }
+  if (millis() - lastStep < 33) return;
+  lastStep = millis();
+
+  if (!sDead) {
+    float sp = fminf(1.6f + sScore * 0.1f, 4.6f);
+    cx += dir * sp;
+    if (cx + cw >= 128) { cx = 128 - cw; dir = -1; }
+    if (cx <= 0) { cx = 0; dir = 1; }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  for (int i = 0; i < stN; i++) {
+    int y = 64 - (i + 1) * 6;
+    if (i % 2 == 0) display.fillRect(stX[i], y, stW[i], 5, WHT);
+    else display.drawRect(stX[i], y, stW[i], 5, WHT);
+  }
+  display.fillRect((int)cx, 64 - (stN + 1) * 6, cw, 5, WHT);
+  char b[16];
+  if (millis() < perfectUntil) drawSmall("PERFECT!", 0, 0);
+  else { sprintf(b, "SCORE %d", sScore); drawSmall(b, 0, 0); }
+  sprintf(b, "BEST %d", sBest);
+  drawSmall(b, 128 - strlen(b) * 6, 0);
+  if (sDead) drawGameOver(sScore, sBest, sNew, millis() - sDeadAt);
+  drawExitBar();
+  display.display();
+}
+
+// ---------- GAME: CAR RACE ----------
+#define RD_L 28
+#define RD_R 100
+struct Traffic { bool on; float x, y; uint8_t type; };
+Traffic trf[4];
+float carX, carSpd, carDist, carNext;
+int carScore, carBest = 0;
+bool carDead, carStarted, carNew = false;
+unsigned long carDeadAt;
+
+void resetCar() {
+  carX = 59; carSpd = 2.5f; carDist = 0; carNext = 40; carScore = 0;
+  carDead = false; carStarted = false; carNew = false;
+  for (int i = 0; i < 4; i++) trf[i].on = false;
+}
+
+void drawCarSprite(int x, int y, int w, int h, bool player) {
+  display.fillRoundRect(x, y, w, h, 3, WHT);
+  display.fillRect(x + 2, y + 3, w - 4, 3, BLK);
+  display.fillRect(x + 2, y + h - 5, w - 4, 2, BLK);
+  display.fillRect(x - 1, y + 2, 1, 3, WHT);
+  display.fillRect(x + w, y + 2, 1, 3, WHT);
+  display.fillRect(x - 1, y + h - 5, 1, 3, WHT);
+  display.fillRect(x + w, y + h - 5, 1, 3, WHT);
+  if (player) { display.drawPixel(x + 1, y, BLK); display.drawPixel(x + w - 2, y, BLK); }
+}
+
+void runCar() {
+  if (pressedEdge) {
+    if (carDead) { if (millis() - carDeadAt > 900) resetCar(); }
+    else carStarted = true;
+  }
+  if (!carDead && !carStarted && (abs(joyX) > 40 || joyY < -40)) carStarted = true;
+  if (millis() - lastStep < 33) return;
+  lastStep = millis();
+
+  bool boost = joyB || touching;
+  if (carStarted && !carDead) {
+    float target = 2.8f + carScore / 400.0f;
+    if (target > 6.0f) target = 6.0f;
+    if (joyY < -30) target += 2.0f; else if (joyY > 30) target -= 1.4f;
+    if (boost) target += 3.0f;
+    carSpd += (target - carSpd) * 0.08f;
+    carX += joyX * 0.045f;
+    if (carX < RD_L + 2) carX = RD_L + 2;
+    if (carX > RD_R - 12) carX = RD_R - 12;
+    carDist += carSpd;
+    carScore = (int)(carDist / 10);
+    carNext -= carSpd;
+    if (carNext <= 0) {
+      int lane = random(3);
+      int tp = (random(100) < 20) ? 1 : 0;
+      float nx = RD_L + lane * 24 + (tp ? 6 : 7);
+      bool ok = true;
+      for (int i = 0; i < 4; i++) if (trf[i].on && trf[i].y < 14 && fabsf(trf[i].x - nx) < 14) ok = false;
+      if (ok) {
+        for (int i = 0; i < 4; i++) {
+          if (!trf[i].on) { trf[i].on = true; trf[i].x = nx; trf[i].y = -22; trf[i].type = tp; break; }
+        }
+        carNext = random(34, 66);
+      } else carNext = 6;
+    }
+    for (int i = 0; i < 4; i++) {
+      if (!trf[i].on) continue;
+      trf[i].y += carSpd - 1.2f;
+      if (trf[i].y > 64) { trf[i].on = false; continue; }
+      int tw = trf[i].type ? 12 : 10, th = trf[i].type ? 20 : 14;
+      if (boxHit((int)carX + 1, 47, 8, 12, (int)trf[i].x + 1, (int)trf[i].y + 1, tw - 2, th - 2)) {
+        carDead = true; carDeadAt = millis();
+        carNew = (carScore > carBest);
+        if (carNew) carBest = carScore;
+      }
+    }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  display.drawFastVLine(RD_L, 0, 64, WHT);
+  display.drawFastVLine(RD_R, 0, 64, WHT);
+  int off = (int)carDist % 16;
+  for (int y = -16 + off; y < 64; y += 16) {
+    display.drawFastVLine(RD_L + 24, y, 8, WHT);
+    display.drawFastVLine(RD_L + 48, y, 8, WHT);
+  }
+  for (int k = 0; k < 3; k++) {
+    int y = ((int)carDist + k * 22) % 66 - 2;
+    display.fillRect(20, y, 3, 3, WHT);
+    display.fillRect(106, y, 3, 3, WHT);
+  }
+  for (int i = 0; i < 4; i++) {
+    if (!trf[i].on) continue;
+    int tw = trf[i].type ? 12 : 10, th = trf[i].type ? 20 : 14;
+    drawCarSprite((int)trf[i].x, (int)trf[i].y, tw, th, false);
+    if (trf[i].type) display.drawFastHLine((int)trf[i].x + 1, (int)trf[i].y + 10, tw - 2, BLK);
+  }
+  drawCarSprite((int)carX, 47, 10, 14, true);
+  if (boost && carStarted && !carDead) {
+    display.drawFastVLine((int)carX + 3, 61, 3, WHT);
+    display.drawFastVLine((int)carX + 6, 61, 3, WHT);
+  }
+
+  char b[12];
+  drawSmall("KM/H", 2, 2);
+  sprintf(b, "%d", (int)(carSpd * 22));
+  drawSmall(b, 2, 12);
+  display.drawRect(5, 24, 14, 36, WHT);
+  int gh = (int)(34 * carSpd / 11.0f);
+  if (gh > 34) gh = 34;
+  display.fillRect(6, 59 - gh, 12, gh, WHT);
+  drawSmall("PTS", 106, 2);
+  sprintf(b, "%d", carScore);
+  drawSmall(b, 104, 12);
+  drawSmall("BEST", 104, 30);
+  sprintf(b, "%d", carBest);
+  drawSmall(b, 104, 40);
+
+  if (!carStarted) drawStartHint(joyAlive() ? "PRESS A TO START" : "TOUCH TO START");
+  if (carDead) drawGameOver(carScore, carBest, carNew, millis() - carDeadAt);
+  drawExitBar();
+  display.display();
+}
+
+// ---------- GAME: SPACE SHOOTER ----------
+struct Bul { bool on; float x, y; };
+struct Foe { bool on; float x, y, vx; uint8_t hp, type; };
+struct Boom { bool on; int x, y; uint8_t f; };
+Bul bl[8];
+Foe fo[6];
+Boom bm[5];
+float shX, shY, starY[14];
+uint8_t starX[14];
+int shScore, shBest = 0, shLives, shNextFoe;
+bool shDead, shStarted, shNew = false;
+unsigned long shDeadAt, shLastShot, shHit;
+
+void addBoom(int x, int y) {
+  for (int i = 0; i < 5; i++) if (!bm[i].on) { bm[i].on = true; bm[i].x = x; bm[i].y = y; bm[i].f = 1; break; }
+}
+
+void resetShoot() {
+  shX = 64; shY = 52; shScore = 0; shLives = 3; shNextFoe = 30;
+  shDead = false; shStarted = false; shNew = false; shHit = 0; shLastShot = 0;
+  for (int i = 0; i < 8; i++) bl[i].on = false;
+  for (int i = 0; i < 6; i++) fo[i].on = false;
+  for (int i = 0; i < 5; i++) bm[i].on = false;
+  for (int i = 0; i < 14; i++) { starX[i] = random(128); starY[i] = random(64); }
+}
+
+void drawFoe(int x, int y, int type, int hp) {
+  bool fr = (millis() / 200) % 2;
+  if (type == 0) {
+    display.fillRoundRect(x - 5, y, 10, 5, 2, WHT);
+    display.drawPixel(x - 2, y + 2, BLK); display.drawPixel(x + 2, y + 2, BLK);
+    display.drawPixel(x - 4, y + 5, WHT); display.drawPixel(x + 4, y + 5, WHT);
+    display.drawPixel(fr ? x - 1 : x - 2, y + 5, WHT);
+    display.drawPixel(fr ? x + 1 : x + 2, y + 5, WHT);
+  } else {
+    display.fillRoundRect(x - 6, y, 12, 7, 3, WHT);
+    display.fillRect(x - 3, y + 2, 2, 2, BLK);
+    display.fillRect(x + 2, y + 2, 2, 2, BLK);
+    display.drawPixel(x - 4, y - 1, WHT); display.drawPixel(x + 4, y - 1, WHT);
+    display.drawPixel(fr ? x - 3 : x - 4, y + 7, WHT);
+    display.drawPixel(fr ? x + 3 : x + 4, y + 7, WHT);
+    if (hp == 1) display.drawLine(x, y, x + 2, y + 6, BLK);
+  }
+}
+
+void runShoot() {
+  if (pressedEdge) {
+    if (shDead) { if (millis() - shDeadAt > 900) resetShoot(); }
+    else shStarted = true;
+  }
+  if (millis() - lastStep < 33) return;
+  lastStep = millis();
+
+  for (int i = 0; i < 14; i++) {
+    starY[i] += 0.6f + (i % 3) * 0.5f;
+    if (starY[i] > 64) { starY[i] = 0; starX[i] = random(128); }
+  }
+
+  if (shStarted && !shDead) {
+    shX += joyX * 0.035f; shY += joyY * 0.03f;
+    if (shX < 7) shX = 7;
+    if (shX > 121) shX = 121;
+    if (shY < 32) shY = 32;
+    if (shY > 57) shY = 57;
+    if ((joyA || touching) && millis() - shLastShot > 170) {
+      shLastShot = millis();
+      for (int i = 0; i < 8; i++) if (!bl[i].on) { bl[i].on = true; bl[i].x = shX; bl[i].y = shY - 8; break; }
+    }
+    for (int i = 0; i < 8; i++) if (bl[i].on) { bl[i].y -= 5; if (bl[i].y < -4) bl[i].on = false; }
+
+    shNextFoe--;
+    if (shNextFoe <= 0) {
+      int lvl = shScore / 40;
+      if (lvl > 22) lvl = 22;
+      shNextFoe = 36 - lvl;
+      for (int i = 0; i < 6; i++) {
+        if (fo[i].on) continue;
+        fo[i].on = true; fo[i].x = random(10, 118); fo[i].y = -8;
+        fo[i].type = (shScore > 60 && random(100) < 35) ? 1 : 0;
+        fo[i].hp = fo[i].type ? 2 : 1;
+        fo[i].vx = fo[i].type ? (random(2) ? 0.8f : -0.8f) : 0;
+        break;
+      }
+    }
+
+    float vy = 0.7f + shScore / 600.0f;
+    if (vy > 1.7f) vy = 1.7f;
+    for (int i = 0; i < 6; i++) {
+      if (!fo[i].on) continue;
+      fo[i].y += vy; fo[i].x += fo[i].vx;
+      if (fo[i].x < 7 || fo[i].x > 121) fo[i].vx = -fo[i].vx;
+      int fw = fo[i].type ? 12 : 10, fh = fo[i].type ? 8 : 6;
+      for (int j = 0; j < 8; j++) {
+        if (!bl[j].on) continue;
+        if (boxHit((int)bl[j].x - 1, (int)bl[j].y - 3, 3, 6, (int)fo[i].x - fw / 2, (int)fo[i].y, fw, fh)) {
+          bl[j].on = false;
+          if (fo[i].hp > 0) fo[i].hp--;
+          if (fo[i].hp == 0) {
+            fo[i].on = false;
+            shScore += fo[i].type ? 30 : 10;
+            addBoom((int)fo[i].x, (int)fo[i].y + 3);
+          }
+          break;
+        }
+      }
+      if (!fo[i].on) continue;
+      bool hitP = (millis() > shHit) &&
+                  boxHit((int)shX - 5, (int)shY - 6, 10, 11, (int)fo[i].x - fw / 2, (int)fo[i].y, fw, fh);
+      if (hitP || fo[i].y > 64) {
+        addBoom((int)fo[i].x, (int)fo[i].y);
+        fo[i].on = false;
+        shLives--;
+        shHit = millis() + 1200;
+        if (shLives <= 0) {
+          shDead = true; shDeadAt = millis();
+          shNew = (shScore > shBest);
+          if (shNew) shBest = shScore;
+        }
+      }
+    }
+  }
+  for (int i = 0; i < 5; i++) if (bm[i].on) { bm[i].f++; if (bm[i].f > 5) bm[i].on = false; }
+
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  for (int i = 0; i < 14; i++) display.drawPixel(starX[i], (int)starY[i], WHT);
+  for (int i = 0; i < 8; i++) if (bl[i].on) display.drawFastVLine((int)bl[i].x, (int)bl[i].y - 2, 4, WHT);
+  for (int i = 0; i < 6; i++) if (fo[i].on) drawFoe((int)fo[i].x, (int)fo[i].y, fo[i].type, fo[i].hp);
+  for (int i = 0; i < 5; i++) {
+    if (!bm[i].on) continue;
+    int r = bm[i].f * 2;
+    display.drawCircle(bm[i].x, bm[i].y, r, WHT);
+    display.drawLine(bm[i].x - r - 2, bm[i].y - r - 2, bm[i].x - r, bm[i].y - r, WHT);
+    display.drawLine(bm[i].x + r + 2, bm[i].y - r - 2, bm[i].x + r, bm[i].y - r, WHT);
+    display.drawLine(bm[i].x - r - 2, bm[i].y + r + 2, bm[i].x - r, bm[i].y + r, WHT);
+    display.drawLine(bm[i].x + r + 2, bm[i].y + r + 2, bm[i].x + r, bm[i].y + r, WHT);
+  }
+  bool vis = (millis() > shHit) || ((millis() / 100) % 2);
+  if (!shDead && vis) {
+    int sx = (int)shX, sy = (int)shY;
+    display.fillTriangle(sx, sy - 7, sx - 4, sy + 3, sx + 4, sy + 3, WHT);
+    display.fillTriangle(sx - 2, sy, sx - 8, sy + 6, sx - 2, sy + 5, WHT);
+    display.fillTriangle(sx + 2, sy, sx + 8, sy + 6, sx + 2, sy + 5, WHT);
+    display.drawPixel(sx, sy - 2, BLK);
+    display.drawLine(sx, sy + 4, sx, sy + ((millis() / 60) % 2 ? 8 : 6), WHT);
+  }
+  char b[16];
+  display.fillRect(0, 0, 80, 9, BLK);
+  sprintf(b, "SCORE %d", shScore);
+  drawSmall(b, 0, 0);
+  for (int i = 0; i < shLives; i++) drawHeart(104 + i * 10, 3, 2);
+  if (!shStarted) drawStartHint(joyAlive() ? "PRESS A TO START" : "TOUCH TO START");
+  if (shDead) drawGameOver(shScore, shBest, shNew, millis() - shDeadAt);
+  drawExitBar();
+  display.display();
+}
+
+// ---------- GAME: TARGET SHOOT ----------
+#define TG_TIME 45000UL
+struct Tgt { bool on; float x, y, vx; uint8_t r, kind; unsigned long born, life; };
+Tgt tgt[3];
+float crX = 64, crY = 36;
+int tgScore, tgBest = 0, tgFx, tgFy;
+bool tgDead, tgStarted, tgNew = false, tgFire = false;
+unsigned long tgDeadAt, tgStart, tgFlash = 0;
+
+void resetTarget() {
+  crX = 64; crY = 36; tgScore = 0; tgDead = false; tgStarted = false; tgNew = false; tgFire = false;
+  for (int i = 0; i < 3; i++) tgt[i].on = false;
+}
+
+void runTarget() {
+  if (pressedEdge) {
+    if (tgDead) { if (millis() - tgDeadAt > 900) resetTarget(); }
+    else if (!tgStarted) { tgStarted = true; tgStart = millis(); }
+    else tgFire = true;
+  }
+  if (millis() - lastStep < 33) return;
+  lastStep = millis();
+
+  if (tgStarted && !tgDead) {
+    crX += joyX * 0.05f; crY += joyY * 0.05f;
+    if (crX < 4) crX = 4;
+    if (crX > 123) crX = 123;
+    if (crY < 14) crY = 14;
+    if (crY > 60) crY = 60;
+    int cnt = 0;
+    for (int i = 0; i < 3; i++) if (tgt[i].on) cnt++;
+    if (cnt < 3 && random(100) < 7) {
+      for (int i = 0; i < 3; i++) {
+        if (tgt[i].on) continue;
+        tgt[i].on = true;
+        tgt[i].kind = (random(100) < 25) ? 1 : 0;
+        tgt[i].r = tgt[i].kind ? 4 : 8;
+        tgt[i].x = random(14, 114); tgt[i].y = random(20, 56);
+        tgt[i].vx = random(-10, 11) / 10.0f;
+        tgt[i].born = millis();
+        tgt[i].life = tgt[i].kind ? 1600 : 2800;
+        break;
+      }
+    }
+    for (int i = 0; i < 3; i++) {
+      if (!tgt[i].on) continue;
+      tgt[i].x += tgt[i].vx;
+      if (tgt[i].x < 12 || tgt[i].x > 116) tgt[i].vx = -tgt[i].vx;
+      if (millis() - tgt[i].born > tgt[i].life) tgt[i].on = false;
+    }
+    if (tgFire) {
+      tgFire = false;
+      tgFlash = millis(); tgFx = (int)crX; tgFy = (int)crY;
+      for (int i = 0; i < 3; i++) {
+        if (!tgt[i].on) continue;
+        float dx = crX - tgt[i].x, dy = crY - tgt[i].y;
+        float rr = tgt[i].r + 1;
+        if (dx * dx + dy * dy <= rr * rr) {
+          tgt[i].on = false;
+          tgScore += tgt[i].kind ? 30 : 10;
+          break;
+        }
+      }
+    }
+    if (millis() - tgStart >= TG_TIME) {
+      tgDead = true; tgDeadAt = millis();
+      tgNew = (tgScore > tgBest);
+      if (tgNew) tgBest = tgScore;
+    }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  for (int i = 0; i < 3; i++) {
+    if (!tgt[i].on) continue;
+    int r = tgt[i].r;
+    bool blink = (millis() - tgt[i].born > tgt[i].life - 500) && ((millis() / 90) % 2);
+    if (blink) continue;
+    int c3 = r / 3; if (c3 < 1) c3 = 1;
+    display.drawCircle((int)tgt[i].x, (int)tgt[i].y, r, WHT);
+    display.drawCircle((int)tgt[i].x, (int)tgt[i].y, r * 2 / 3, WHT);
+    display.fillCircle((int)tgt[i].x, (int)tgt[i].y, c3, WHT);
+  }
+  int cxi = (int)crX, cyi = (int)crY;
+  display.drawCircle(cxi, cyi, 5, WHT);
+  display.drawFastHLine(cxi - 9, cyi, 5, WHT);
+  display.drawFastHLine(cxi + 5, cyi, 5, WHT);
+  display.drawFastVLine(cxi, cyi - 9, 5, WHT);
+  display.drawFastVLine(cxi, cyi + 5, 5, WHT);
+  display.drawPixel(cxi, cyi, WHT);
+  if (millis() - tgFlash < 120) display.drawCircle(tgFx, tgFy, 8 + (int)((millis() - tgFlash) / 15), WHT);
+
+  long rem = tgStarted ? (long)TG_TIME - (long)(millis() - tgStart) : (long)TG_TIME;
+  if (rem < 0) rem = 0;
+  display.drawRect(0, 0, 128, 4, WHT);
+  display.fillRect(1, 1, (int)(126L * rem / (long)TG_TIME), 2, WHT);
+  char b[16];
+  sprintf(b, "SCORE %d", tgScore);
+  drawSmall(b, 0, 6);
+  sprintf(b, "%lds", rem / 1000 + 1);
+  drawSmall(b, 128 - strlen(b) * 6, 6);
+  if (!tgStarted) drawStartHint(joyAlive() ? "PRESS A TO START" : "TOUCH TO START");
+  if (tgDead) drawGameOver(tgScore, tgBest, tgNew, millis() - tgDeadAt);
+  drawExitBar();
+  display.display();
+}
+
+// ---------- GAME: PONG ----------
+#define PGW 3
+#define PGH 16
+float pgY, aiY, pbX, pbY, pbVX, pbVY;
+int pgScore, pgBest = 0;
+bool pgDead, pgStarted, pgNew = false;
+unsigned long pgDeadAt;
+
+void serveBall(int dirn) {
+  pbX = 62; pbY = 31;
+  pbVX = 2.2f * dirn;
+  pbVY = random(2) ? 1.1f : -1.1f;
+}
+
+void resetPong() {
+  pgY = 24; aiY = 24; pgScore = 0; pgDead = false; pgStarted = false; pgNew = false;
+  serveBall(1);
+}
+
+void runPong() {
+  if (pressedEdge) {
+    if (pgDead) { if (millis() - pgDeadAt > 900) resetPong(); }
+    else pgStarted = true;
+  }
+  if (!pgDead && !pgStarted && abs(joyY) > 40) pgStarted = true;
+  if (millis() - lastStep < 33) return;
+  lastStep = millis();
+
+  if (pgStarted && !pgDead) {
+    pgY += joyY * 0.05f;
+    if (pgY < 0) pgY = 0;
+    if (pgY > 64 - PGH) pgY = 64 - PGH;
+
+    float aiSp = 1.7f + pgScore * 0.05f;
+    if (aiSp > 3.4f) aiSp = 3.4f;
+    float tgY = (pbVX > 0) ? pbY - PGH / 2 + 1 : 24;
+    float d = tgY - aiY;
+    if (d > aiSp) d = aiSp;
+    if (d < -aiSp) d = -aiSp;
+    aiY += d;
+    if (aiY < 0) aiY = 0;
+    if (aiY > 64 - PGH) aiY = 64 - PGH;
+
+    pbX += pbVX; pbY += pbVY;
+    if (pbY < 0) { pbY = 0; pbVY = -pbVY; }
+    if (pbY > 61) { pbY = 61; pbVY = -pbVY; }
+
+    if (pbVX < 0 && pbX <= 4 + PGW && pbX >= 0 && pbY + 3 >= pgY && pbY <= pgY + PGH) {
+      float off = (pbY + 1.5f - (pgY + PGH / 2)) / (PGH / 2);
+      pbVX = -pbVX * 1.06f;
+      if (pbVX > 5.5f) pbVX = 5.5f;
+      pbVY = off * 2.8f;
+      pbX = 4 + PGW + 1;
+      pgScore++;
+    }
+    if (pbVX > 0 && pbX + 3 >= 121 && pbX <= 124 && pbY + 3 >= aiY && pbY <= aiY + PGH) {
+      float off = (pbY + 1.5f - (aiY + PGH / 2)) / (PGH / 2);
+      pbVX = -pbVX;
+      pbVY = off * 2.8f;
+      pbX = 121 - 4;
+    }
+    if (pbX < -4) {
+      pgDead = true; pgDeadAt = millis();
+      pgNew = (pgScore > pgBest);
+      if (pgNew) pgBest = pgScore;
+    }
+    if (pbX > 131) { pgScore += 5; serveBall(-1); }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(WHT);
+  for (int y = 0; y < 64; y += 6) display.drawFastVLine(63, y, 3, WHT);
+  display.fillRect(4, (int)pgY, PGW, PGH, WHT);
+  display.fillRect(121, (int)aiY, PGW, PGH, WHT);
+  display.fillRect((int)pbX, (int)pbY, 3, 3, WHT);
+  char b[16];
+  sprintf(b, "%d", pgScore);
+  drawSmall(b, 40, 2, 2);
+  sprintf(b, "BEST %d", pgBest);
+  drawSmall(b, 128 - strlen(b) * 6 - 8, 2);
+  if (!pgStarted) drawStartHint(joyAlive() ? "PRESS A TO START" : "TOUCH TO START");
+  if (pgDead) drawGameOver(pgScore, pgBest, pgNew, millis() - pgDeadAt);
+  drawExitBar();
+  display.display();
+}
+
+// ---------- Mode switching ----------
+void goHome() {
+  mode = M_HOME;
+  roboEyes.setPosition(DEFAULT);
+}
+
+void exitGame() {
+  display.invertDisplay(false);
+  mode = M_GAMEMENU;
+  slideOff = 0;
+}
+
+void openMode(int idx) {
+  slideOff = 0;
+  if (idx == 0) mode = M_CLOCK;
+  else if (idx == 1) {
+    mode = M_WEATHER;
+    if (!wOk || millis() - wLast > 600000UL) { drawWeather(); fetchWeather(); }
+  }
+  else if (idx == 2) mode = M_STOPWATCH;
+  else if (idx == 3) { mode = M_TIMER; tState = T_SET; tMins = 0; }
+  else if (idx == 4) mode = M_GAMEMENU;
+  else { mode = M_CONNECT; connPage = 0; lastDraw = 0; }
+}
+
+void openGame(int idx) {
+  lastStep = 0;
+  if (idx == 0) { resetDino(); mode = M_DINO; }
+  else if (idx == 1) { resetFlappy(); mode = M_FLAPPY; }
+  else if (idx == 2) { resetStack(); mode = M_STACK; }
+  else if (idx == 3) { resetCar(); mode = M_CAR; }
+  else if (idx == 4) { resetShoot(); mode = M_SHOOT; }
+  else if (idx == 5) { resetTarget(); mode = M_TARGET; }
+  else { resetPong(); mode = M_PONG; }
+}
+
+int curScore() {
+  switch (mode) {
+    case M_DINO: return (int)dScore;
+    case M_FLAPPY: return fScore;
+    case M_STACK: return sScore;
+    case M_CAR: return carScore;
+    case M_SHOOT: return shScore;
+    case M_TARGET: return tgScore;
+    case M_PONG: return pgScore;
+    default: return 0;
+  }
+}
+
+// ---------- DASHBOARD PAGE ----------
+const char PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b0620">
+<title>ArduinoTech</title>
+<style>
+:root{--c1:#00f0ff;--c2:#ff2bd6;--c3:#8a5cff;--c4:#39ff88}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;min-height:100%;color:#eaf6ff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{background:linear-gradient(-45deg,#12062e,#1b0a4a,#06243f,#2a0a3d);background-size:400% 400%;animation:bgm 18s ease infinite;overflow-x:hidden}
+@keyframes bgm{0%{background-position:0 50%}50%{background-position:100% 50%}100%{background-position:0 50%}}
+#fx{position:fixed;inset:0;z-index:0;pointer-events:none}
+.wrap{position:relative;z-index:1;max-width:560px;margin:0 auto;padding:14px 14px 110px}
+header{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:22px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 40px rgba(138,92,255,.35)}
+.logo{width:56px;height:56px;flex:none;filter:drop-shadow(0 0 8px var(--c1));animation:fl 3s ease-in-out infinite}
+@keyframes fl{50%{transform:translateY(-4px) rotate(4deg)}}
+.brand{font-size:25px;font-weight:900;background:linear-gradient(90deg,var(--c1),var(--c2),var(--c3),var(--c1));background-size:300% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:sh 5s linear infinite}
+@keyframes sh{to{background-position:300% 0}}
+.sub{font-size:10px;opacity:.7;letter-spacing:3px;text-transform:uppercase;margin-top:2px}
+.pill{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:11px;padding:6px 10px;border-radius:99px;background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.16)}
+.dot{width:9px;height:9px;border-radius:50%;background:#ff4d6d;box-shadow:0 0 10px #ff4d6d}
+.dot.on{background:var(--c4);box-shadow:0 0 12px var(--c4);animation:pl 1.4s infinite}
+@keyframes pl{50%{transform:scale(1.5);opacity:.6}}
+.pg{display:none}.pg.on{display:block;animation:in .35s ease}
+@keyframes in{from{opacity:0;transform:translateY(12px)}}
+.card{margin-top:14px;padding:14px;border-radius:22px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 8px 40px rgba(0,0,0,.35),inset 0 0 30px rgba(255,255,255,.03)}
+h2{margin:0 0 12px;font-size:14px;letter-spacing:3px;text-transform:uppercase;color:var(--c1);text-shadow:0 0 12px var(--c1)}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}
+.ex{padding:10px 2px 8px;border-radius:16px;border:1px solid rgba(255,255,255,.14);background:linear-gradient(160deg,rgba(255,255,255,.11),rgba(255,255,255,.02));color:#fff;font:inherit;font-size:10.5px;cursor:pointer;transition:.18s;display:flex;flex-direction:column;align-items:center;gap:4px}
+.ex b{font-size:27px;line-height:1;filter:drop-shadow(0 0 6px rgba(255,255,255,.35))}
+.ex:active{transform:scale(.9)}
+.ex.act{border-color:var(--c1);box-shadow:0 0 18px var(--c1),inset 0 0 14px rgba(0,240,255,.35);background:linear-gradient(160deg,rgba(0,240,255,.28),rgba(255,43,214,.2))}
+.wide{width:100%;margin-top:12px;padding:13px;border-radius:16px;border:1px solid rgba(255,255,255,.25);background:linear-gradient(135deg,rgba(0,240,255,.22),rgba(255,43,214,.22));color:#fff;font:800 12px system-ui;letter-spacing:1.2px}
+.wide.act{box-shadow:0 0 22px var(--c2);border-color:var(--c2)}
+.wide:active{transform:scale(.97)}
+textarea{width:100%;height:84px;resize:none;border-radius:16px;border:1px solid rgba(0,240,255,.5);background:rgba(0,0,0,.4);color:#fff;font:600 18px system-ui;padding:12px;outline:none;box-shadow:inset 0 0 20px rgba(0,240,255,.15)}
+textarea:focus{box-shadow:0 0 20px rgba(0,240,255,.5),inset 0 0 20px rgba(0,240,255,.2)}
+.row{display:flex;gap:8px;margin-top:10px}
+.b{flex:1;padding:13px 4px;border-radius:14px;border:0;font:800 12px system-ui;letter-spacing:1px;color:#05010f;background:linear-gradient(135deg,var(--c1),var(--c3));box-shadow:0 0 16px rgba(0,240,255,.5)}
+.b.alt{background:linear-gradient(135deg,var(--c2),#ff9f43);box-shadow:0 0 16px rgba(255,43,214,.5)}
+.b.gh{background:rgba(255,255,255,.12);color:#fff;box-shadow:none;border:1px solid rgba(255,255,255,.25)}
+.b.on{outline:2px solid #fff;box-shadow:0 0 20px #fff}
+.b:active{transform:scale(.94)}
+.live{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:12px;letter-spacing:1px}
+.chips{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
+.chips span{padding:8px 13px;border-radius:99px;font-size:12px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2)}
+.chips span:active{background:rgba(0,240,255,.35)}
+#pad{display:block;width:100%;aspect-ratio:2/1;image-rendering:pixelated;border-radius:14px;border:2px solid var(--c1);background:#02060f;box-shadow:0 0 24px rgba(0,240,255,.45),inset 0 0 20px rgba(0,240,255,.2);touch-action:none}
+.seg{display:flex;gap:8px;margin-bottom:10px}
+.seg button{flex:1;padding:10px;border-radius:14px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:#fff;font:800 12px system-ui;letter-spacing:1px}
+.seg button.on{background:linear-gradient(135deg,var(--c1),var(--c2));color:#05010f;box-shadow:0 0 16px var(--c2)}
+.pad{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 4px 4px}
+#joy{position:relative;width:180px;height:180px;flex:none;border-radius:50%;touch-action:none;user-select:none;-webkit-user-select:none;background:radial-gradient(circle,rgba(0,240,255,.18),rgba(138,92,255,.12) 55%,rgba(0,0,0,.35));border:2px solid rgba(0,240,255,.55);box-shadow:0 0 30px rgba(0,240,255,.4),inset 0 0 40px rgba(138,92,255,.4)}
+#joy:before{content:"";position:absolute;inset:18%;border-radius:50%;border:1px dashed rgba(255,255,255,.25)}
+#knob{position:absolute;left:50%;top:50%;width:84px;height:84px;margin:-42px 0 0 -42px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#fff,var(--c1) 35%,var(--c3));box-shadow:0 0 28px var(--c2),0 6px 14px rgba(0,0,0,.5);pointer-events:none}
+#dpad{display:none;width:186px;height:186px;flex:none;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr);gap:6px}
+#dpad.show{display:grid}
+.ar{border-radius:18px;border:2px solid rgba(0,240,255,.6);background:linear-gradient(160deg,rgba(0,240,255,.3),rgba(138,92,255,.3));color:#fff;font-size:26px;touch-action:none;user-select:none;-webkit-user-select:none;box-shadow:0 0 16px rgba(0,240,255,.4)}
+.ar.dn{filter:brightness(1.7);transform:scale(.92)}
+.au{grid-column:2;grid-row:1}.al{grid-column:1;grid-row:2}.ar2{grid-column:3;grid-row:2}.ad{grid-column:2;grid-row:3}
+.btns{display:flex;flex-direction:column;gap:14px}
+.btns button{width:86px;height:86px;border-radius:50%;border:2px solid rgba(255,255,255,.45);color:#fff;font:900 15px system-ui;letter-spacing:1px;touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .08s}
+#bA{background:radial-gradient(circle at 35% 30%,#ff9ad9,var(--c2) 50%,#6a0f5b);box-shadow:0 0 24px var(--c2)}
+#bB{background:radial-gradient(circle at 35% 30%,#b8fff0,var(--c4) 50%,#0b5b36);box-shadow:0 0 24px var(--c4)}
+.btns button.dn{transform:scale(.88);filter:brightness(1.4)}
+.sw{display:flex;gap:11px;flex-wrap:wrap;justify-content:center}
+.swb{width:44px;height:44px;border-radius:50%;border:2px solid rgba(255,255,255,.75)}
+.swb:active{transform:scale(.88)}
+.cp{flex:1;display:flex;align-items:center;justify-content:space-between;padding:6px 12px;border-radius:14px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.25);font:800 12px system-ui;letter-spacing:1px}
+.cp input{width:46px;height:34px;border:0;background:none;padding:0}
+.sl{display:flex;flex-direction:column;gap:6px;font-size:12px;letter-spacing:2px;margin-top:12px}
+input[type=range]{width:100%;accent-color:#ff2bd6}
+#st{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#st div{padding:10px;border-radius:14px;background:rgba(0,0,0,.3);font-size:11px;letter-spacing:1px;opacity:.95}
+#st b{display:block;font-size:17px;color:var(--c1);margin-top:2px;letter-spacing:0}
+.foot{margin-top:18px;text-align:center;font-size:11px;opacity:.55;letter-spacing:2px}
+nav{position:fixed;left:50%;transform:translateX(-50%);bottom:max(10px,env(safe-area-inset-bottom));z-index:5;display:flex;gap:4px;padding:7px;border-radius:26px;width:min(94vw,520px);background:rgba(10,6,32,.78);border:1px solid rgba(255,255,255,.18);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);box-shadow:0 0 30px rgba(0,240,255,.25)}
+nav button{flex:1;border:0;background:transparent;color:#cfe;font:inherit;font-size:10.5px;padding:7px 0;border-radius:18px;display:flex;flex-direction:column;align-items:center;gap:2px}
+nav button b{font-size:21px}
+nav button.on{background:linear-gradient(135deg,var(--c1),var(--c2));color:#05010f;font-weight:800;box-shadow:0 0 18px var(--c2)}
+.pop{position:fixed;z-index:9;font-size:34px;pointer-events:none;animation:pp .9s ease-out forwards}
+@keyframes pp{from{transform:translate(-50%,0) scale(1)}to{transform:translate(-50%,-90px) scale(1.8);opacity:0}}
+</style></head><body>
+<canvas id="fx"></canvas>
+<div class="wrap">
+<header>
+<svg class="logo" viewBox="0 0 64 64"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#00f0ff"/><stop offset="1" stop-color="#ff2bd6"/></linearGradient></defs>
+<polygon points="32,3 58,18 58,46 32,61 6,46 6,18" fill="#0b0b1e" stroke="url(#lg)" stroke-width="3"/>
+<rect x="21" y="21" width="22" height="22" rx="4" fill="none" stroke="url(#lg)" stroke-width="2.5"/>
+<g stroke="url(#lg)" stroke-width="2" stroke-linecap="round"><path d="M26 14v7M32 14v7M38 14v7M26 43v7M32 43v7M38 43v7M14 26h7M14 32h7M14 38h7M43 26h7M43 32h7M43 38h7"/></g>
+<path d="M35 24 27 33h5l-3 8 8-10h-5z" fill="url(#lg)"/></svg>
+<div><div class="brand">ArduinoTech</div><div class="sub">Mochi Control Center</div></div>
+<div class="pill"><span class="dot" id="dot"></span><span id="onl">OFFLINE</span></div>
+</header>
+
+<section class="pg on"><div class="card"><h2>Expressions</h2><div class="grid" id="exg"></div>
+<button class="wide" id="autoBtn">AUTO MODE: OFF</button></div></section>
+
+<section class="pg"><div class="card"><h2>Draw Pad</h2>
+<canvas id="pad" width="128" height="64"></canvas>
+<div class="row"><button class="b on" id="penB">PEN</button><button class="b gh" id="eraB">ERASER</button><button class="b alt" id="clrB">CLEAR</button></div>
+<div class="row" id="sizes"></div></div>
+<div class="card"><h2>Type Text</h2>
+<textarea id="txt" maxlength="60" placeholder="Write something for Mochi..."></textarea>
+<div class="row"><button class="b" onclick="sendT(0)">SEND</button><button class="b alt" onclick="sendT(1)">SCROLL</button><button class="b gh" onclick="clr()">CLEAR</button></div>
+<label class="live"><input type="checkbox" id="live"> LIVE TYPING</label>
+<div class="chips" id="chips"></div></div></section>
+
+<section class="pg"><div class="card"><h2>Games</h2><div class="grid" id="gg"></div></div>
+<div class="card" id="padCard"><h2 id="padT">Controls</h2>
+<div class="seg"><button id="mJ" class="on">JOYSTICK</button><button id="mA">ARROWS</button></div>
+<div class="pad"><div id="joy"><div id="knob"></div></div>
+<div id="dpad"><button class="ar au" data-d="u">&#9650;</button><button class="ar al" data-d="l">&#9664;</button><button class="ar ar2" data-d="r">&#9654;</button><button class="ar ad" data-d="d">&#9660;</button></div>
+<div class="btns"><button id="bA">A</button><button id="bB">B</button></div></div>
+<button class="wide" onclick="api('/m?id=5')">EXIT GAME</button></div></section>
+
+<section class="pg"><div class="card"><h2>Neon Colors</h2><div class="sw" id="sw"></div>
+<div class="row"><label class="cp">CUSTOM<input type="color" id="cc" value="#ff00ff"></label><button class="b gh" onclick="led('fx=0');markFx(0)">LED OFF</button></div></div>
+<div class="card"><h2>Neon Effects</h2><div class="grid" id="fg"></div></div>
+<div class="card"><h2>Tune</h2>
+<div class="sl">BRIGHTNESS<input type="range" id="lb" min="5" max="255" value="90"></div>
+<div class="sl">SPEED<input type="range" id="ls" min="1" max="10" value="5"></div></div></section>
+
+<section class="pg"><div class="card"><h2>Modes</h2><div class="grid" id="mg"></div></div>
+<div class="card"><h2>Status</h2><div id="st"></div></div>
+<div class="foot">ARDUINOTECH &bull; MOCHI</div></section>
+</div>
+<nav id="nav"></nav>
+<script>
+const $=i=>document.getElementById(i);
+const EX=[["😐","Normal"],["😴","Tired"],["😠","Angry"],["😊","Happy"],["😌","Enjoying"],["😭","Crying"],["🤔","Thinking"],["💃","Dancing"],["😍","Love"],["🥱","Sleepy"],["😲","Surprised"],["😂","Laughing"],["😉","Wink"],["😎","Cool"],["😵","Dizzy"],["😱","Scared"],["🤩","Excited"],["😒","Bored"],["😈","Evil"],["😳","Shy"],["😘","Kiss"],["👁️","Cyclops"],["😕","Confused"],["👾","Glitch"]];
+const GM=[["🦖","Dino Run","JUMP","DUCK"],["🐦","Flappy","FLAP",""],["🧱","Stack","DROP",""],["🏎️","Car Race","","BOOST"],["🚀","Shooter","FIRE",""],["🎯","Target","FIRE",""],["🏓","Pong","",""]];
+const MD=[["👀","Eyes",0],["🕒","Clock",1],["⛅","Weather",2],["⏱️","Stopwatch",3],["⏳","Timer",4],["🎮","Games",5],["📋","Menu",6],["📱","Connect",7],["🖍️","Draw",8]];
+const MN=["Eyes","Menu","Clock","Weather","Stopwatch","Timer","Game list","Dino Run","Flappy","Stack","Car Race","Shooter","Target","Pong","Connect","Text","Draw"];
+const FXN=[["⛔","Off"],["💡","Solid"],["🌬️","Breathe"],["🔦","Blink"],["⚡","Strobe"],["🌈","Rainbow"],["🎨","Color Fade"],["🔮","VIBGYOR"],["🏃","Chase"],["↔️","Dual Chase"],["🎭","Theater"],["📡","Scanner"],["☄️","Comet"],["🌠","Meteor"],["✨","Twinkle"],["⭐","Sparkle"],["🌊","Wave"],["🖌️","Color Wipe"],["💓","Heartbeat"],["🏀","Bounce"],["🔥","Fire"],["🕯️","Candle"],["🚓","Police"],["🕺","Disco"],["🐋","Ocean"],["🌌","Aurora"],["🌋","Lava"],["🎆","Fireworks"]];
+const VB=[["Violet","8f00ff"],["Indigo","4b0082"],["Blue","0000ff"],["Green","00ff00"],["Yellow","ffff00"],["Orange","ff7f00"],["Red","ff0000"]];
+const TB=[["😎","Faces"],["🖍️","Pad"],["🎮","Games"],["💡","Neon"],["⚙️","Modes"]];
+const CH=["HELLO","ArduinoTech","Good morning","I love you","LOL","Be right back"];
+let au=0,tab=0,lt2;
+function api(p){return fetch(p,{cache:"no-store"}).then(r=>r.text()).catch(()=>{setOn(false);return""})}
+function setOn(v){$("dot").classList.toggle("on",v);$("onl").textContent=v?"ONLINE":"OFFLINE"}
+function pop(t,el){const r=el.getBoundingClientRect(),p=document.createElement("span");p.className="pop";p.textContent=t;p.style.left=(r.left+r.width/2)+"px";p.style.top=r.top+"px";document.body.appendChild(p);setTimeout(()=>p.remove(),900)}
+function mark(i){document.querySelectorAll("#exg .ex").forEach((b,k)=>b.classList.toggle("act",k===i))}
+function markFx(i){document.querySelectorAll("#fg .ex").forEach((b,k)=>b.classList.toggle("act",k===i))}
+function pick(i,b){api("/e?id="+i);pop(EX[i][0],b);mark(i)}
+function autoUI(){const b=$("autoBtn");b.textContent="AUTO MODE: "+(au?"ON (STARTS AFTER 10s IDLE)":"OFF");b.classList.toggle("act",!!au)}
+function go(n){tab=n;document.querySelectorAll(".pg").forEach((s,i)=>s.classList.toggle("on",i===n));document.querySelectorAll("#nav button").forEach((b,i)=>b.classList.toggle("on",i===n));window.scrollTo(0,0)}
+function sendT(m){api("/t?m="+m+"&s="+encodeURIComponent($("txt").value))}
+function clr(){$("txt").value="";api("/m?id=0")}
+function led(q){return api("/l?"+q)}
+function game(i,b){api("/g?id="+i);pop(GM[i][0],b);const g=GM[i];$("padT").textContent="Controls - "+g[1];$("bA").textContent=g[2]||"A";$("bB").textContent=g[3]||"B";$("bA").style.visibility=g[2]?"visible":"hidden";$("bB").style.visibility=g[3]?"visible":"hidden";$("padCard").scrollIntoView({behavior:"smooth"})}
+function mk(par,html,fn){const b=document.createElement("button");b.className="ex";b.innerHTML=html;b.onclick=()=>fn(b);$(par).appendChild(b)}
+EX.forEach((e,i)=>mk("exg","<b>"+e[0]+"</b>"+e[1],b=>pick(i,b)));
+GM.forEach((g,i)=>mk("gg","<b>"+g[0]+"</b>"+g[1],b=>game(i,b)));
+MD.forEach(m=>mk("mg","<b>"+m[0]+"</b>"+m[1],b=>{api("/m?id="+m[2]);pop(m[0],b)}));
+FXN.forEach((f,i)=>mk("fg","<b>"+f[0]+"</b>"+f[1],b=>{led("fx="+i);pop(f[0],b);markFx(i)}));
+VB.forEach(v=>{const s=document.createElement("button");s.className="swb";s.style.background="#"+v[1];s.style.boxShadow="0 0 18px #"+v[1];s.title=v[0];s.onclick=()=>led("c="+v[1]);$("sw").appendChild(s)});
+CH.forEach(c=>{const s=document.createElement("span");s.textContent=c;s.onclick=()=>{$("txt").value=c;sendT(0)};$("chips").appendChild(s)});
+TB.forEach((t,i)=>{const b=document.createElement("button");b.innerHTML="<b>"+t[0]+"</b>"+t[1];b.onclick=()=>go(i);$("nav").appendChild(b)});
+go(0);
+$("autoBtn").onclick=()=>{au^=1;api("/a?on="+au);autoUI()};
+$("txt").addEventListener("input",()=>{if($("live").checked){clearTimeout(lt2);lt2=setTimeout(()=>sendT(0),220)}});
+let tl=0;
+function thr(q){const n=Date.now();if(n-tl>120){tl=n;led(q)}}
+$("cc").addEventListener("input",e=>thr("c="+e.target.value.slice(1)));
+$("lb").addEventListener("input",e=>thr("b="+e.target.value));
+$("ls").addEventListener("input",e=>thr("sp="+e.target.value));
+$("lb").addEventListener("change",e=>led("b="+e.target.value));
+$("ls").addEventListener("change",e=>led("sp="+e.target.value));
+async function poll(){const t=await api("/s");if(!t)return;try{const s=JSON.parse(t);setOn(true);mark(s.m===0?s.e:-1);markFx(s.lf);au=s.au;autoUI();$("st").innerHTML=`<div>MODE<b>${MN[s.m]||"?"}</b></div><div>FACE<b>${EX[s.e]?EX[s.e][1]:"-"}</b></div><div>SCORE<b>${s.sc}</b></div><div>UPTIME<b>${Math.floor(s.up/60)}m ${s.up%60}s</b></div><div>NEON<b>${FXN[s.lf]?FXN[s.lf][1]:"-"}</b></div><div>IDLE<b>${s.id}s</b></div>`}catch(e){}}
+setInterval(poll,1500);poll();
+
+const pad=$("pad"),pc=pad.getContext("2d"),img=pc.createImageData(128,64),bm=new Uint8Array(8192);
+let pw=2,er=0,pend=[],pbusy=false,lastP=null;
+function rd(){const d=img.data;for(let i=0;i<8192;i++){const o=i*4,v=bm[i];d[o]=v?0:3;d[o+1]=v?240:6;d[o+2]=v?255:15;d[o+3]=255}pc.putImageData(img,0,0)}
+function pl(x0,y0,x1,y1){const h=pw>>1,c=er?0:1;let dx=Math.abs(x1-x0),sx=x0<x1?1:-1,dy=-Math.abs(y1-y0),sy=y0<y1?1:-1,e=dx+dy;for(;;){for(let a=0;a<pw;a++)for(let b=0;b<pw;b++){const X=x0-h+a,Y=y0-h+b;if(X>=0&&X<128&&Y>=0&&Y<64)bm[Y*128+X]=c}if(x0===x1&&y0===y1)break;const e2=2*e;if(e2>=dy){e+=dy;x0+=sx}if(e2<=dx){e+=dx;y0+=sy}}}
+function pp(e){const r=pad.getBoundingClientRect();return[Math.max(0,Math.min(127,Math.floor((e.clientX-r.left)/r.width*128))),Math.max(0,Math.min(63,Math.floor((e.clientY-r.top)/r.height*64)))]}
+function flush(){if(pbusy||!pend.length)return;pbusy=true;const s=pend.splice(0,40).join(";");fetch("/d?w="+pw+"&e="+er+"&s="+encodeURIComponent(s),{cache:"no-store"}).catch(()=>{}).finally(()=>{pbusy=false;if(pend.length)flush()})}
+pad.addEventListener("pointerdown",e=>{e.preventDefault();pad.setPointerCapture(e.pointerId);const p=pp(e);lastP=p;pl(p[0],p[1],p[0],p[1]);pend.push(p.concat(p).join(","));rd();flush()});
+pad.addEventListener("pointermove",e=>{if(!lastP)return;const p=pp(e);if(p[0]===lastP[0]&&p[1]===lastP[1])return;pl(lastP[0],lastP[1],p[0],p[1]);pend.push(lastP.concat(p).join(","));lastP=p;rd();flush()});
+const pe=()=>{lastP=null};pad.addEventListener("pointerup",pe);pad.addEventListener("pointercancel",pe);
+function tools(){$("penB").classList.toggle("on",!er);$("eraB").classList.toggle("on",!!er);document.querySelectorAll("#sizes button").forEach(b=>b.classList.toggle("on",+b.dataset.s===pw))}
+$("penB").onclick=()=>{er=0;tools()};$("eraB").onclick=()=>{er=1;tools()};
+$("clrB").onclick=()=>{bm.fill(0);rd();pend=[];api("/dc")};
+[1,2,3,5].forEach(s=>{const b=document.createElement("button");b.className="b gh";b.dataset.s=s;b.textContent="SIZE "+s;b.onclick=()=>{pw=s;tools()};$("sizes").appendChild(b)});
+tools();rd();
+
+const J={x:0,y:0,a:0,b:0};let last="",lt=0,fly=false,pid=null;
+const joy=$("joy"),knob=$("knob");
+function jm(e){const r=joy.getBoundingClientRect(),R=r.width/2;let dx=e.clientX-(r.left+R),dy=e.clientY-(r.top+R);const d=Math.hypot(dx,dy),m=R*.62;if(d>m){dx*=m/d;dy*=m/d}knob.style.transform="translate("+dx+"px,"+dy+"px)";J.x=Math.round(dx/m*100);J.y=Math.round(dy/m*100)}
+joy.addEventListener("pointerdown",e=>{pid=e.pointerId;joy.setPointerCapture(pid);jm(e)});
+joy.addEventListener("pointermove",e=>{if(e.pointerId===pid)jm(e)});
+const je=e=>{if(e.pointerId===pid){pid=null;knob.style.transform="";J.x=0;J.y=0}};
+joy.addEventListener("pointerup",je);joy.addEventListener("pointercancel",je);
+function hold(b,k){b.addEventListener("pointerdown",e=>{e.preventDefault();J[k]=1;b.classList.add("dn")});const up=()=>{J[k]=0;b.classList.remove("dn")};b.addEventListener("pointerup",up);b.addEventListener("pointercancel",up);b.addEventListener("pointerleave",up)}
+hold($("bA"),"a");hold($("bB"),"b");
+const D={u:0,d:0,l:0,r:0};
+function dp(){J.x=(D.r?100:0)-(D.l?100:0);J.y=(D.d?100:0)-(D.u?100:0)}
+document.querySelectorAll(".ar").forEach(b=>{const k=b.dataset.d;b.addEventListener("pointerdown",e=>{e.preventDefault();D[k]=1;b.classList.add("dn");dp()});const up=()=>{D[k]=0;b.classList.remove("dn");dp()};["pointerup","pointercancel","pointerleave"].forEach(ev=>b.addEventListener(ev,up))});
+function ctl(a){$("mJ").classList.toggle("on",!a);$("mA").classList.toggle("on",!!a);joy.style.display=a?"none":"block";$("dpad").classList.toggle("show",!!a);J.x=0;J.y=0;D.u=D.d=D.l=D.r=0}
+$("mJ").onclick=()=>ctl(0);$("mA").onclick=()=>ctl(1);
+setInterval(()=>{if(tab!==2||fly)return;const s="/j?x="+J.x+"&y="+J.y+"&a="+J.a+"&b="+J.b,n=Date.now();if(s===last&&n-lt<500)return;last=s;lt=n;fly=true;fetch(s,{cache:"no-store"}).catch(()=>{}).finally(()=>{fly=false})},45);
+
+const cv=$("fx"),g2=cv.getContext("2d");let W,H,P=[];
+function rs(){W=cv.width=innerWidth;H=cv.height=innerHeight;P=Array.from({length:Math.min(46,(W/9)|0)},()=>({x:Math.random()*W,y:Math.random()*H,vx:(Math.random()-.5)*.6,vy:(Math.random()-.5)*.6}))}
+addEventListener("resize",rs);rs();
+(function f(){g2.clearRect(0,0,W,H);for(const p of P){p.x+=p.vx;p.y+=p.vy;if(p.x<0||p.x>W)p.vx*=-1;if(p.y<0||p.y>H)p.vy*=-1;g2.fillStyle="rgba(0,240,255,.8)";g2.fillRect(p.x,p.y,2,2)}for(let i=0;i<P.length;i++)for(let j=i+1;j<P.length;j++){const d=Math.hypot(P[i].x-P[j].x,P[i].y-P[j].y);if(d<110){g2.strokeStyle="rgba(255,43,214,"+(.35*(1-d/110))+")";g2.beginPath();g2.moveTo(P[i].x,P[i].y);g2.lineTo(P[j].x,P[j].y);g2.stroke()}}requestAnimationFrame(f)})();
+</script></body></html>)rawliteral";
+
+// ---------- WEB SERVER HANDLERS ----------
+void handleRoot() { server.send_P(200, "text/html", PAGE); }
+
+void handleNotFound() {
+  if (server.uri() == "/favicon.ico") { server.send(204, "text/plain", ""); return; }
+  server.sendHeader("Location", String("http://") + server.client().localIP().toString() + "/", true);
+  server.send(302, "text/plain", "");
+}
+
+void handleExpr() {
+  int id = server.arg("id").toInt();
+  if (id < 0) id = 0;
+  if (id >= NUM_EXPR) id = NUM_EXPR - 1;
+  lastInteract = millis();
+  display.invertDisplay(false);
+  mode = M_HOME;
+  moodCounter = id;
+  applyExpression(id);
+  server.send(200, "text/plain", "ok");
+}
+
+void handleAuto() {
+  autoExpr = (server.arg("on") == "1");
+  autoT = millis();
+  lastInteract = millis();
+  server.send(200, "text/plain", "ok");
+}
+
+void handleText() {
+  String s = server.arg("s"), o = "";
+  for (unsigned i = 0; i < s.length() && o.length() < 60; i++) {
+    char c = s[i];
+    if (c >= 32 && c <= 126) o += c;
+  }
+  o.trim();
+  txtStr = o;
+  txtScroll = (server.arg("m") == "1");
+  txtT = millis();
+  lastInteract = millis();
+  display.invertDisplay(false);
+  mode = M_TEXT;
+  server.send(200, "text/plain", "ok");
+}
+
+void handleDraw() {
+  int pw = server.arg("w").toInt();
+  if (pw < 1) pw = 1;
+  if (pw > 7) pw = 7;
+  bool er = server.arg("e") == "1";
+  String s = server.arg("s");
+  int v[4], n = 0, cur = 0;
+  bool have = false;
+  for (unsigned i = 0; i <= s.length(); i++) {
+    char c = (i < s.length()) ? s[i] : ';';
+    if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); have = true; }
+    else if (c == ',' || c == ';') {
+      if (have && n < 4) v[n++] = cur;
+      cur = 0; have = false;
+      if (c == ';') {
+        if (n == 4) padLine(v[0], v[1], v[2], v[3], pw, er);
+        n = 0;
+      }
+    }
+  }
+  lastInteract = millis();
+  display.invertDisplay(false);
+  mode = M_DRAW;
+  server.send(200, "text/plain", "ok");
+}
+
+void handleClear() {
+  padCv.fillScreen(0);
+  lastInteract = millis();
+  display.invertDisplay(false);
+  mode = M_DRAW;
+  server.send(200, "text/plain", "ok");
+}
+
+void handleGame() {
+  int id = server.arg("id").toInt();
+  if (id < 0) id = 0;
+  if (id > 6) id = 6;
+  lastInteract = millis();
+  display.invertDisplay(false);
+  openGame(id);
+  server.send(200, "text/plain", "ok");
+}
+
+void handleMode() {
+  int id = server.arg("id").toInt();
+  lastInteract = millis();
+  display.invertDisplay(false);
+  slideOff = 0;
+  if (id == 0) goHome();
+  else if (id == 1) openMode(0);
+  else if (id == 2) openMode(1);
+  else if (id == 3) openMode(2);
+  else if (id == 4) openMode(3);
+  else if (id == 5) mode = M_GAMEMENU;
+  else if (id == 7) openMode(5);
+  else if (id == 8) mode = M_DRAW;
+  else mode = M_MENU;
+  server.send(200, "text/plain", "ok");
+}
+
+void handleJoy() {
+  joyX = constrain(server.arg("x").toInt(), -100, 100);
+  joyY = constrain(server.arg("y").toInt(), -100, 100);
+  bool a = server.arg("a").toInt() != 0;
+  joyB = server.arg("b").toInt() != 0;
+  if (a && !joyA) fireEdge = true;
+  joyA = a;
+  joyLast = millis();
+  if (joyX != 0 || joyY != 0 || a || joyB) lastInteract = millis();
+  server.send(200, "text/plain", "ok");
+}
+
+void handleLed() {
+  if (server.hasArg("fx")) {
+    int f = server.arg("fx").toInt();
+    if (f < 0) f = 0;
+    if (f >= NUM_FX) f = NUM_FX - 1;
+    ledSetFx(f);
+  }
+  if (server.hasArg("c")) {
+    ledCol = strtoul(server.arg("c").c_str(), NULL, 16) & 0xFFFFFF;
+    ledIdx = 7;
+    for (int i = 0; i < 7; i++) if (VIB[i] == ledCol) ledIdx = i;
+    if (!server.hasArg("fx") && !fxUsesColor(ledFx)) ledSetFx(1);
+  }
+  if (server.hasArg("b")) {
+    int b = server.arg("b").toInt();
+    if (b < 5) b = 5;
+    if (b > 255) b = 255;
+    ledBr = b;
+    strip.setBrightness(ledBr);
+  }
+  if (server.hasArg("sp")) {
+    int sp = server.arg("sp").toInt();
+    if (sp < 1) sp = 1;
+    if (sp > 10) sp = 10;
+    ledSp = sp;
+  }
+  server.send(200, "text/plain", "ok");
+}
+
+void handleStatus() {
+  String j = "{\"m\":" + String((int)mode) + ",\"e\":" + String(expr) + ",\"au\":" + String(autoExpr ? 1 : 0) +
+             ",\"sc\":" + String(curScore()) + ",\"up\":" + String(millis() / 1000) +
+             ",\"lf\":" + String(ledFx) + ",\"id\":" + String((millis() - lastInteract) / 1000) + "}";
+  server.send(200, "application/json", j);
+}
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(touchPin, INPUT);
+  pinMode(BTN_PIN, INPUT_PULLUP);
+
+  strip.begin();
+  strip.setBrightness(ledBr);
+  strip.clear();
+  strip.show();
+  padCv.fillScreen(0);
+
+  Wire.begin(21, 20);
+  Wire.setClock(400000);
+  delay(250);
+  display.begin(SSD1306_SWITCHCAPVCC, i2c_Address);
+  showSplash();
+
+  roboEyes.begin(SCREEN_WIDTH, SCREEN_HEIGHT, 100);
+  applyExpression(0);
+
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_NAME, AP_PASS);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  configTime(GMT_OFFSET, 0, "pool.ntp.org", "time.nist.gov");
+  dnsServer.start(53, "*", WiFi.softAPIP());
+
+  server.on("/", handleRoot);
+  server.on("/e", handleExpr);
+  server.on("/a", handleAuto);
+  server.on("/t", handleText);
+  server.on("/d", handleDraw);
+  server.on("/dc", handleClear);
+  server.on("/g", handleGame);
+  server.on("/m", handleMode);
+  server.on("/j", handleJoy);
+  server.on("/l", handleLed);
+  server.on("/s", handleStatus);
+  server.onNotFound(handleNotFound);
+  server.begin();
+}
+
+void loop() {
+  dnsServer.processNextRequest();
+  server.handleClient();
+  if (!joyAlive()) { joyX = 0; joyY = 0; joyA = false; joyB = false; }
+  buttonTick();
+  ledTick();
+
+  Gesture g = readGesture();
+  if (fireEdge) { pressedEdge = true; fireEdge = false; }
+  {
+    static bool prevUp = false;
+    bool up = joyY < -60;
+    joyUpEdge = up && !prevUp;
+    prevUp = up;
+  }
+  if (touching || pressedEdge) lastInteract = millis();
+
+  switch (mode) {
+    case M_HOME:
+      if (g == G_SINGLE) {
+        moodCounter = (moodCounter + 1) % NUM_EXPR;
+        applyExpression(moodCounter);
+      } else if (g == G_DOUBLE) {
+        mode = M_MENU;
+        slideOff = 0;
+      }
+      if (mode == M_HOME) {
+        if (autoExpr && millis() - lastInteract > 10000 && millis() - autoT > 6000) {
+          autoT = millis();
+          int e;
+          do { e = random(NUM_EXPR); } while (e == expr);
+          moodCounter = e;
+          applyExpression(e);
+        }
+        expressionTick();
+        roboEyes.update();
+      }
+      break;
+
+    case M_MENU:
+      if (g == G_SINGLE) { menuIndex = (menuIndex + 1) % 6; slideOff = 1; }
+      else if (g == G_DOUBLE) openMode(menuIndex);
+      else if (g == G_LONG) goHome();
+      if (mode == M_MENU && millis() - lastDraw > 30) {
+        lastDraw = millis();
+        slideOff *= 0.65f;
+        if (fabsf(slideOff) < 0.03f) slideOff = 0;
+        drawCarousel(mainNames, 6, menuIndex, 0);
+      }
+      break;
+
+    case M_GAMEMENU:
+      if (g == G_SINGLE) { gameIndex = (gameIndex + 1) % 7; slideOff = 1; }
+      else if (g == G_DOUBLE) openGame(gameIndex);
+      else if (g == G_LONG) { mode = M_MENU; slideOff = 0; }
+      if (mode == M_GAMEMENU && millis() - lastDraw > 30) {
+        lastDraw = millis();
+        slideOff *= 0.65f;
+        if (fabsf(slideOff) < 0.03f) slideOff = 0;
+        drawCarousel(gameNames, 7, gameIndex, 1);
+      }
+      break;
+
+    case M_DINO:
+    case M_FLAPPY:
+    case M_STACK:
+    case M_CAR:
+    case M_SHOOT:
+    case M_TARGET:
+    case M_PONG:
+      if (touching && holdMs >= GAME_EXIT_MS) { exitGame(); break; }
+      if (mode == M_DINO) runDino();
+      else if (mode == M_FLAPPY) runFlappy();
+      else if (mode == M_STACK) runStack();
+      else if (mode == M_CAR) runCar();
+      else if (mode == M_SHOOT) runShoot();
+      else if (mode == M_TARGET) runTarget();
+      else runPong();
+      break;
+
+    default:
+      if (g == G_LONG) {
+        if (mode == M_TIMER && tState == T_SET && tMins > 0) startTimer();
+        else goHome();
+        break;
+      }
+      if (g == G_DOUBLE) { mode = M_MENU; slideOff = 0; break; }
+
+      if (mode == M_STOPWATCH && g == G_SINGLE) {
+        if (swState == 0) { swStart = millis(); swState = 1; }
+        else if (swState == 1) { swElapsed = millis() - swStart; swState = 2; }
+        else { swElapsed = 0; swState = 0; }
+      }
+      if (mode == M_TIMER && g == G_SINGLE) {
+        if (tState == T_SET) tMins = (tMins >= 60) ? 1 : tMins + 1;
+        else tState = T_SET;
+      }
+      if (mode == M_CONNECT && g == G_SINGLE) { connPage = (connPage + 1) % 6; lastDraw = 0; }
+      if (mode == M_TEXT && g == G_SINGLE) { txtScroll = !txtScroll; txtT = millis(); }
+      if (mode == M_WEATHER && millis() - wLast > 600000UL) fetchWeather();
+
+      {
+        unsigned long iv = (mode == M_CONNECT) ? 250UL : (mode == M_DRAW ? 40UL : 60UL);
+        if (millis() - lastDraw > iv) {
+          lastDraw = millis();
+          if (mode == M_CLOCK) drawClock();
+          else if (mode == M_WEATHER) drawWeather();
+          else if (mode == M_STOPWATCH) drawStopwatch();
+          else if (mode == M_TIMER) drawTimer();
+          else if (mode == M_CONNECT) drawConnect();
+          else if (mode == M_TEXT) drawTextMode();
+          else if (mode == M_DRAW) drawPadMode();
+        }
+      }
+      break;
+  }
+}
